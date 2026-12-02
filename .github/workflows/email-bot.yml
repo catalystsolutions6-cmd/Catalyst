@@ -1,0 +1,31 @@
+# Email bot scheduler (free on GitHub). It asks the website "is it time to send the next email?"
+# once a minute. The website decides: it only sends from 10:00 AM Pakistan time, one email
+# every 5 minutes, to the list saved in Admin -> Email bot.
+name: Email bot (daily, 10 AM Pakistan)
+
+on:
+  schedule:
+    - cron: "35 4 * * *" # 9:35 AM Pakistan: starts early because GitHub can run schedules late
+    - cron: "30 10 * * *" # 3:30 PM Pakistan: carries on if a long list is not finished yet
+  workflow_dispatch: # "Run workflow" button, to start it by hand
+
+concurrency:
+  group: email-bot
+  cancel-in-progress: false
+
+jobs:
+  send:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - name: Send today's emails, one every few minutes
+        env:
+          SITE: ${{ vars.MAILBOT_SITE_URL || 'https://catalyst-37cd.vercel.app' }}
+        run: |
+          end=$((SECONDS + 350 * 60))
+          while [ $SECONDS -lt $end ]; do
+            r=$(curl -s -m 90 -X POST "$SITE/api/mailbot/tick" || echo '{"done":false,"message":"site not reachable"}')
+            echo "$(TZ=Asia/Karachi date +%H:%M) $r"
+            if echo "$r" | grep -q '"done":true'; then exit 0; fi
+            sleep 60
+          done

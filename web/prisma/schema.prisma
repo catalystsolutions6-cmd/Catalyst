@@ -101,3 +101,42 @@ model Session {
   createdAt DateTime @default(now())
   expiresAt DateTime
 }
+
+// ---- Email bot: sends one saved template to a daily list through the owner's Zoho Mail ----
+model MailBotSettings {
+  id         String    @id @default("main")
+  fromEmail  String    @default("") // Zoho address that sends (also the SMTP login)
+  fromName   String    @default("")
+  smtpHost   String    @default("") // e.g. smtppro.zoho.com; found automatically on "Connect"
+  smtpPass   String    @default("") // Zoho app password
+  subject    String    @default("")
+  body       String    @default("") // plain text, {name} and {email} are filled in
+  addUnsub   Boolean   @default(true) // add an "unsubscribe" line at the bottom
+  startHour  Int       @default(10) // Pakistan time
+  endHour    Int       @default(21) // stop for the day at this hour (Pakistan time)
+  gapMinutes Int       @default(5)
+  paused     Boolean   @default(false)
+  secret     String    @default("") // signs unsubscribe links
+  lastSendAt DateTime?
+  updatedAt  DateTime  @updatedAt
+}
+
+model MailBotRecipient {
+  id        String    @id @default(cuid())
+  email     String
+  name      String?
+  day       String // send date, YYYY-MM-DD in Pakistan time
+  position  Int       @default(0)
+  status    String    @default("queued") // queued | sending | sent | failed | skipped
+  error     String?
+  sentAt    DateTime?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  @@index([status, day])
+}
+
+model MailBotUnsubscribe {
+  email     String   @id
+  createdAt DateTime @default(now())
+}

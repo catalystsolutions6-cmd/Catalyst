@@ -11,6 +11,7 @@ const nav = [
   ["/admin/orders", "🧾", "Orders"],
   ["/admin/shops", "🏬", "Shops"],
   ["/admin/products", "📦", "Products"],
+  ["/admin/email-bot", "✉️", "Email bot"],
 ];
 
 export default async function PanelLayout({ children }: { children: React.ReactNode }) {

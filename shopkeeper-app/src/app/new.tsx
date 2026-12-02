@@ -7,12 +7,13 @@ import {
   Platform,
   Pressable,
   ScrollView,
+  Switch,
   Text,
   View,
 } from "react-native";
 import { router, useLocalSearchParams } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { api, type ProductStatus } from "../api";
+import { api, imageUrl, type ProductStatus } from "../api";
 import { EMPTY_FORM, ListingForm, parsePrice, specsFromObject, specsToObject, validate, type FormErrors, type FormValues } from "../ListingForm";
 import { analysisCopy, PermissionDeniedError, pickPhotos, type PhotoSource } from "../photos";
 import { Button, C, Card } from "../ui";
@@ -31,6 +32,10 @@ export default function NewListing() {
   const [saving, setSaving] = useState<ProductStatus | null>(null);
   // Uploads start as soon as a photo is taken, so publishing is instant later.
   const uploads = useRef(new Map<string, Promise<string>>());
+  // White-background copies, made on the server right after each upload. null = clean-up failed.
+  const cleans = useRef(new Map<string, Promise<string | null>>());
+  const [cleaned, setCleaned] = useState<Record<string, string | null>>({});
+  const [whiteBg, setWhiteBg] = useState(true);
   const autoOpened = useRef(false);
 
   useEffect(() => {
@@ -45,7 +50,23 @@ export default function NewListing() {
       const p = api.uploadImage(uri).then((r) => r.url);
       p.catch(() => {}); // surfaced on publish
       uploads.current.set(uri, p);
+      startClean(uri);
     }
+  }
+
+  function startClean(uri: string) {
+    const c = uploads.current
+      .get(uri)!
+      .then((url) => api.cleanImage(url))
+      .then((r) => r.url)
+      .catch(() => null);
+    cleans.current.set(uri, c);
+    setCleaned((m) => {
+      const next = { ...m };
+      delete next[uri];
+      return next;
+    });
+    void c.then((url) => setCleaned((m) => ({ ...m, [uri]: url })));
   }
 
   async function addPhotos(src: PhotoSource, first = false) {
@@ -95,6 +116,7 @@ export default function NewListing() {
   function removePhoto(uri: string) {
     setPhotos((p) => p.filter((x) => x !== uri));
     uploads.current.delete(uri);
+    cleans.current.delete(uri);
   }
 
   async function save(status: ProductStatus) {
@@ -113,10 +135,13 @@ export default function NewListing() {
       let images: string[];
       try {
         images = await Promise.all(
-          photos.map((uri) => {
+          photos.map(async (uri) => {
             // Retry any upload that failed earlier (e.g. bad signal).
             const p = uploads.current.get(uri);
-            return p ? p.catch(() => api.uploadImage(uri).then((r) => r.url)) : api.uploadImage(uri).then((r) => r.url);
+            const original = await (p ? p.catch(() => api.uploadImage(uri).then((r) => r.url)) : api.uploadImage(uri).then((r) => r.url));
+            if (!whiteBg) return original;
+            const clean = (await cleans.current.get(uri)) ?? (await api.cleanImage(original).then((r) => r.url).catch(() => null));
+            return clean ?? original;
           }),
         );
       } catch {
@@ -171,7 +196,15 @@ export default function NewListing() {
         <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginBottom: 14 }}>
           {photos.map((uri, i) => (
             <View key={uri} style={{ marginRight: 10 }}>
-              <Image source={{ uri }} style={{ width: i === 0 ? 150 : 100, height: i === 0 ? 150 : 100, borderRadius: 12, backgroundColor: C.border }} />
+              <Image
+                source={{ uri: whiteBg && cleaned[uri] ? imageUrl(cleaned[uri]!) : uri }}
+                style={{ width: i === 0 ? 150 : 100, height: i === 0 ? 150 : 100, borderRadius: 12, backgroundColor: C.border, borderWidth: 1, borderColor: C.border }}
+              />
+              {whiteBg && cleaned[uri] === undefined && (
+                <View style={{ position: "absolute", top: 0, left: 0, right: 0, height: i === 0 ? 150 : 100, borderRadius: 12, backgroundColor: "#FFFFFFAA", alignItems: "center", justifyContent: "center" }}>
+                  <ActivityIndicator color={C.primary} />
+                </View>
+              )}
               {phase === "review" && (
                 <Pressable
                   onPress={() => removePhoto(uri)}
@@ -196,6 +229,24 @@ export default function NewListing() {
             </Pressable>
           )}
         </ScrollView>
+
+        {photos.length > 0 && (
+          <View style={{ flexDirection: "row", alignItems: "center", backgroundColor: C.card, borderRadius: 12, borderWidth: 1, borderColor: C.border, padding: 12, marginBottom: 14 }}>
+            <View style={{ flex: 1, marginRight: 10 }}>
+              <Text style={{ fontWeight: "700", color: C.text }}>White background</Text>
+              <Text style={{ color: C.muted, fontSize: 13, marginTop: 2 }}>
+                {!whiteBg
+                  ? "Your original photos will be used."
+                  : photos.some((u) => cleaned[u] === undefined)
+                    ? "Cutting out your product…"
+                    : photos.some((u) => cleaned[u] === null)
+                      ? "Some photos could not be cleaned; the original is used for those."
+                      : "Cropped to the same square size on white."}
+              </Text>
+            </View>
+            <Switch value={whiteBg} onValueChange={setWhiteBg} trackColor={{ true: C.primary, false: C.border }} thumbColor="#fff" />
+          </View>
+        )}
 
         {phase === "analyzing" ? (
           <Card style={{ alignItems: "center", paddingVertical: 32 }}>

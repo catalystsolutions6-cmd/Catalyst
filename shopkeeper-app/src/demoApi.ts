@@ -52,6 +52,10 @@ export const demoApi = {
     await wait(300);
     return { url: localUri };
   },
+  cleanImage: async (url: string) => {
+    await wait(900);
+    return { url, backgroundRemoved: false };
+  },
   analyze: async (_localUri: string) => {
     await wait(2200);
     return { ...SAMPLE_DRAFT, specs: { ...SAMPLE_DRAFT.specs } };

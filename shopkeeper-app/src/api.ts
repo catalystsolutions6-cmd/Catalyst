@@ -207,6 +207,13 @@ const realApi = {
    * ?stream=1 makes the server send keep-alive spaces while the AI works, so slow answers
    * are not cut off by the network; errors then arrive in the body as {error, status}.
    */
+  /** Cuts the product out of an uploaded photo and centres it on a white 1200x1200 square. */
+  cleanImage: (uploadedUrl: string) =>
+    request<{ url: string; backgroundRemoved: boolean }>(
+      "/api/shop/uploads/clean",
+      { method: "POST", body: JSON.stringify({ imageUrl: uploadedUrl }) },
+      60000,
+    ),
   analyze: async (localUri: string, uploadedUrl?: string) => {
     const once = async () => {
       const body = uploadedUrl ? JSON.stringify({ imageUrl: uploadedUrl }) : await imageForm(localUri);

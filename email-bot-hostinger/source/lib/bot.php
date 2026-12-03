@@ -46,8 +46,13 @@ function self_update(): array
 {
     $root = dirname(__DIR__);
     $got = [];
+    // Ask GitHub for the newest commit first, so we don't get an old cached copy of the files.
+    $base = UPDATE_BASE;
+    $meta = http_get('https://api.github.com/repos/catalystsolutions6-cmd/Catalyst/commits/claude/project-thread-2xumzf');
+    $sha = $meta ? (json_decode($meta, true)['sha'] ?? '') : '';
+    if (preg_match('/^[0-9a-f]{40}$/', (string)$sha)) $base = str_replace('/claude/project-thread-2xumzf/', "/$sha/", UPDATE_BASE);
     foreach (UPDATE_FILES as $f) {
-        $body = http_get(UPDATE_BASE . $f . '?t=' . time());
+        $body = http_get($base . $f);
         if ($body === null || strncmp($body, '<?php', 5) !== 0) return [false, "Could not download $f from GitHub. Nothing was changed."];
         $got[$f] = $body;
     }

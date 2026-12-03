@@ -45,14 +45,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $email = strtolower($p('from_email'));
             $login = $p('smtp_user');
             $typed = preg_replace('/\s+/', '', (string)($_POST['smtp_pass'] ?? ''));
-            $same = $provider === $s['provider'] && $email === $s['from_email'] && ($provider === 'zoho' || $login === $s['smtp_user']);
+            $same = $provider === $s['provider'] && $email === $s['from_email'] && ($provider === 'zoho' || $login === $s['smtp_user'] || $s['smtp_host'] === BREVO_API);
             $pass = $typed !== '' ? $typed : ($same ? $s['smtp_pass'] : '');
             $vals = ['from_email' => $email, 'from_name' => $p('from_name'), 'smtp_user' => $login, 'provider' => $provider];
             if (!filter_var($email, FILTER_VALIDATE_EMAIL)) { flash('error', 'Enter your email address (the one people will see and reply to)', $vals); back($self . '#zoho'); }
             if ($provider === 'brevo') {
-                if ($login === '' || $pass === '') { flash('error', 'Paste the Brevo SMTP login and SMTP key', $vals); back($self . '#zoho'); }
+                if ($pass === '') { flash('error', 'Paste the Brevo API key (starts with xkeysib-)', $vals); back($self . '#zoho'); }
+                $api = is_brevo_api_key($pass);
+                if (!$api && $login === '') { flash('error', 'That looks like an SMTP key, which also needs the SMTP login. Easier: paste a Brevo API key (starts with xkeysib-) instead.', $vals); back($self . '#zoho'); }
                 if ($err = check_brevo($login, $pass)) { flash('error', $err, $vals); back($self . '#zoho'); }
-                save_settings(['provider' => 'brevo', 'from_email' => $email, 'from_name' => $p('from_name'), 'smtp_user' => $login, 'smtp_pass' => $pass, 'smtp_host' => BREVO_HOST]);
+                save_settings(['provider' => 'brevo', 'from_email' => $email, 'from_name' => $p('from_name'), 'smtp_user' => $api ? '' : $login, 'smtp_pass' => $pass, 'smtp_host' => $api ? BREVO_API : BREVO_HOST]);
                 flash('ok', 'Connected to Brevo. Now press "Send test email now" to check that Brevo accepts your sender address.'); back($self . '#zoho');
             }
             if ($pass === '') { flash('error', 'Paste the Zoho app password', $vals); back($self . '#zoho'); }
@@ -243,14 +245,15 @@ code.cmd{display:block;background:#0f172a;color:#e2e8f0;padding:10px;border-radi
         <div><label>Sender name</label><input type="text" name="from_name" value="<?= $v('from_name', $s['from_name']) ?>" placeholder="e.g. Catalyst Solutions"></div>
       </div>
       <div id="b-fields" style="<?= $isB ? '' : 'display:none' ?>">
-        <label>Brevo SMTP login</label><input type="text" name="smtp_user" class="mono" value="<?= $v('smtp_user', $s['smtp_user']) ?>" placeholder="e.g. 8a1b2c001@smtp-brevo.com">
-        <div class="hint">In Brevo: top-right menu → SMTP &amp; API → SMTP tab. Copy "Login" and generate an SMTP key.</div>
+        <div class="hint" style="margin-top:8px">In Brevo: top-right menu → <b>SMTP &amp; API</b> → <b>API Keys</b> tab → <b>Generate a new API key</b>. Copy the whole key (it starts with <code>xkeysib-</code>) and paste it below.</div>
+        <details style="margin-top:6px"><summary class="hint">Using an SMTP key instead?</summary>
+          <label>Brevo SMTP login</label><input type="text" name="smtp_user" class="mono" value="<?= $v('smtp_user', $s['smtp_user']) ?>" placeholder="e.g. 8a1b2c001@smtp-brevo.com"></details>
       </div>
-      <label><span id="pw-label"><?= $isB ? 'Brevo SMTP key' : 'Zoho app password' ?></span> <?= $s['smtp_host'] ? '(saved; leave empty to keep it)' : '' ?></label>
+      <label><span id="pw-label"><?= $isB ? 'Brevo API key' : 'Zoho app password' ?></span> <?= $s['smtp_host'] ? '(saved; leave empty to keep it)' : '' ?></label>
       <input type="password" name="smtp_pass" class="mono" autocomplete="off" placeholder="<?= $s['smtp_host'] ? '••••••••••••' : 'paste it here' ?>">
       <button><?= $s['smtp_host'] ? 'Save & re-check' : 'Connect' ?></button>
     </form>
-    <script>function sw(){var b=document.querySelector('input[name=provider][value=brevo]').checked;document.getElementById('b-fields').style.display=b?'':'none';document.getElementById('pw-label').textContent=b?'Brevo SMTP key':'Zoho app password';}</script>
+    <script>function sw(){var b=document.querySelector('input[name=provider][value=brevo]').checked;document.getElementById('b-fields').style.display=b?'':'none';document.getElementById('pw-label').textContent=b?'Brevo API key':'Zoho app password';}</script>
   </div>
 
   <div id="lists">

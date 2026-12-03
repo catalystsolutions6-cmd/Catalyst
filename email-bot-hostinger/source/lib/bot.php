@@ -21,7 +21,8 @@ const ZOHO_HOSTS = [
     'smtppro.zoho.com.au', 'smtp.zoho.com.au',
 ];
 const BREVO_HOST = 'smtp-relay.brevo.com';
-const BOT_VERSION = '2026-12-03.2';
+const BOT_VERSION = '2026-12-03.3';
+const BREVO_API = 'api.brevo.com'; // smtp_host value when sending with a Brevo API key (HTTPS, never blocked by hosting)
 // "Update bot" button downloads the latest files from here.
 const UPDATE_BASE = 'https://raw.githubusercontent.com/catalystsolutions6-cmd/Catalyst/claude/project-thread-2xumzf/email-bot-hostinger/source/';
 const UPDATE_FILES = ['index.php', 'tick.php', 'unsubscribe.php', 'lib/bot.php'];
@@ -147,15 +148,47 @@ function mailer(string $host, string $user, string $pass): PHPMailer
 }
 
 /** Log in to Brevo's SMTP relay; returns null when OK, else an error. */
+function is_brevo_api_key(string $key): bool { return strncmp($key, 'xkeysib-', 8) === 0; }
+
+/** Call the Brevo API. Returns [http_code, decoded_json_or_null, raw_body]. */
+function brevo_api(string $key, string $method, string $path, ?array $body = null): array
+{
+    $c = curl_init('https://api.brevo.com/v3' . $path);
+    $opts = [CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 30, CURLOPT_CUSTOMREQUEST => $method,
+        CURLOPT_HTTPHEADER => ['api-key: ' . $key, 'accept: application/json', 'content-type: application/json']];
+    if ($body !== null) $opts[CURLOPT_POSTFIELDS] = json_encode($body);
+    curl_setopt_array($c, $opts);
+    $raw = curl_exec($c);
+    $code = (int)curl_getinfo($c, CURLINFO_HTTP_CODE);
+    $err = curl_error($c);
+    curl_close($c);
+    if ($raw === false) return [0, null, $err];
+    return [$code, json_decode((string)$raw, true), (string)$raw];
+}
+
+function brevo_api_error(int $code, ?array $j, string $raw): string
+{
+    $msg = is_array($j) ? (string)($j['message'] ?? $raw) : $raw;
+    if (preg_match('/unrecogni[sz]ed IP|IP address/i', $msg)) return 'Brevo blocked this server\'s IP address. In Brevo: top-right menu > Security > Authorised IPs, turn off "IP blocking" (or add the IP it shows), then try again.';
+    if ($code === 401) return 'Brevo did not accept the API key. In Brevo: top-right menu > SMTP & API > API Keys tab > Generate a new API key, copy the whole key (starts with xkeysib-).';
+    if ($code === 0) return 'Could not reach Brevo from this hosting: ' . substr($msg, 0, 150);
+    return friendly_error("Brevo: $msg");
+}
+
 function check_brevo(string $login, string $key): ?string
 {
+    if (is_brevo_api_key($key)) {
+        [$code, $j, $raw] = brevo_api($key, 'GET', '/account');
+        return $code === 200 ? null : brevo_api_error($code, $j, $raw);
+    }
     $m = mailer(BREVO_HOST, $login, $key);
     try {
         if ($m->smtpConnect()) { $m->smtpClose(); return null; }
         return 'Could not log in to Brevo.';
     } catch (Throwable $e) {
         $msg = $e->getMessage();
-        if (preg_match('/authenticate|535|auth/i', $msg)) return 'Brevo did not accept the SMTP login + key. In Brevo open "SMTP & API" > SMTP tab, copy the Login (looks like 1234abc@smtp-brevo.com) and generate a new SMTP key.';
+        if (preg_match('/authenticate|535|auth/i', $msg)) return 'Brevo did not accept the SMTP login + key. Easiest fix: use a Brevo API key instead (SMTP & API > API Keys > Generate, starts with xkeysib-); then the login box is not needed.';
+        if (preg_match('/connect|timed out|timeout|refused/i', $msg)) return 'This hosting could not reach Brevo\'s mail port. Use a Brevo API key instead (SMTP & API > API Keys > Generate a new API key, starts with xkeysib-). It works over normal web traffic, so hosting can\'t block it.';
         return friendly_error($msg);
     } finally { $m->smtpClose(); }
 }
@@ -205,15 +238,26 @@ function send_template(array $s, string $email, ?string $name): void
     $unsub = $s['add_unsub'] === '1' && $s['base_url'] !== '';
     $link = $unsub ? unsub_link($s, $email) : '';
     $brevo = $s['provider'] === 'brevo';
+    $html = '<div style="font-family:Arial,sans-serif;font-size:14px;line-height:1.6;color:#111">' . nl2br(h($text)) . '</div>'
+        . ($unsub ? '<p style="margin-top:28px;font-family:Arial,sans-serif;font-size:12px;color:#888">Don\'t want these emails? <a href="' . h($link) . '" style="color:#888">Unsubscribe</a></p>' : '');
+    $plain = $text . ($unsub ? "\n\n--\nDon't want these emails? Unsubscribe: $link" : '');
+    if ($brevo && is_brevo_api_key($s['smtp_pass'])) {
+        $sender = ['email' => $s['from_email']] + ($s['from_name'] !== '' ? ['name' => $s['from_name']] : []);
+        $msg = ['sender' => $sender, 'replyTo' => $sender, 'to' => [['email' => $email] + ($name ? ['name' => $name] : [])],
+            'subject' => $subject, 'htmlContent' => $html, 'textContent' => $plain];
+        if ($unsub) $msg['headers'] = ['List-Unsubscribe' => '<' . $link . '>'];
+        [$code, $j, $raw] = brevo_api($s['smtp_pass'], 'POST', '/smtp/email', $msg);
+        if ($code < 200 || $code >= 300) throw new RuntimeException(brevo_api_error($code, $j, $raw));
+        return;
+    }
     $m = mailer($s['smtp_host'], $brevo ? $s['smtp_user'] : $s['from_email'], $s['smtp_pass']);
     $m->setFrom($s['from_email'], $s['from_name']);
     $m->addReplyTo($s['from_email'], $s['from_name']); // replies always come back to the Zoho inbox
     $m->addAddress($email, (string)$name);
     $m->Subject = $subject;
     $m->isHTML(true);
-    $m->Body = '<div style="font-family:Arial,sans-serif;font-size:14px;line-height:1.6;color:#111">' . nl2br(h($text)) . '</div>'
-        . ($unsub ? '<p style="margin-top:28px;font-family:Arial,sans-serif;font-size:12px;color:#888">Don\'t want these emails? <a href="' . h($link) . '" style="color:#888">Unsubscribe</a></p>' : '');
-    $m->AltBody = $text . ($unsub ? "\n\n--\nDon't want these emails? Unsubscribe: $link" : '');
+    $m->Body = $html;
+    $m->AltBody = $plain;
     if ($unsub) $m->addCustomHeader('List-Unsubscribe', '<' . $link . '>');
     $m->send();
 }

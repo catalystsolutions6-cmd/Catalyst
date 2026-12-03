@@ -21,6 +21,43 @@ const ZOHO_HOSTS = [
     'smtppro.zoho.com.au', 'smtp.zoho.com.au',
 ];
 const BREVO_HOST = 'smtp-relay.brevo.com';
+const BOT_VERSION = '2026-12-03.2';
+// "Update bot" button downloads the latest files from here.
+const UPDATE_BASE = 'https://raw.githubusercontent.com/catalystsolutions6-cmd/Catalyst/claude/project-thread-2xumzf/email-bot-hostinger/source/';
+const UPDATE_FILES = ['index.php', 'tick.php', 'unsubscribe.php', 'lib/bot.php'];
+
+function http_get(string $url): ?string
+{
+    if (function_exists('curl_init')) {
+        $c = curl_init($url);
+        curl_setopt_array($c, [CURLOPT_RETURNTRANSFER => true, CURLOPT_FOLLOWLOCATION => true, CURLOPT_TIMEOUT => 30, CURLOPT_USERAGENT => 'emailbot-updater']);
+        $body = curl_exec($c);
+        $code = (int)curl_getinfo($c, CURLINFO_HTTP_CODE);
+        curl_close($c);
+        return ($body !== false && $code === 200) ? (string)$body : null;
+    }
+    $body = @file_get_contents($url, false, stream_context_create(['http' => ['timeout' => 30, 'header' => "User-Agent: emailbot-updater\r\n"]]));
+    return $body === false ? null : $body;
+}
+
+/** Download the newest bot files from GitHub and replace these ones. Returns [ok, message]. */
+function self_update(): array
+{
+    $root = dirname(__DIR__);
+    $got = [];
+    foreach (UPDATE_FILES as $f) {
+        $body = http_get(UPDATE_BASE . $f . '?t=' . time());
+        if ($body === null || strncmp($body, '<?php', 5) !== 0) return [false, "Could not download $f from GitHub. Nothing was changed."];
+        $got[$f] = $body;
+    }
+    if (!preg_match("/const BOT_VERSION = '([^']+)'/", $got['lib/bot.php'], $m)) return [false, 'Downloaded files look wrong. Nothing was changed.'];
+    foreach ($got as $f => $body) {
+        $tmp = "$root/$f.new";
+        if (file_put_contents($tmp, $body) === false || !rename($tmp, "$root/$f")) return [false, "Could not write $f (file permissions)."];
+    }
+    if (function_exists('opcache_reset')) @opcache_reset();
+    return [true, $m[1] === BOT_VERSION ? "Already up to date (version {$m[1]})." : "Updated to version {$m[1]}."];
+}
 const DEFAULTS = [
     'admin_hash' => '', 'secret' => '', 'base_url' => '',
     'from_email' => '', 'from_name' => '', 'smtp_host' => '', 'smtp_pass' => '',

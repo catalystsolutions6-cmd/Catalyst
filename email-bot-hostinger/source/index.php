@@ -106,6 +106,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             db()->prepare('UPDATE recipients SET status = "queued", error = NULL WHERE day = ? AND status = "failed"')->execute([$p('day')]); back($self . '#lists');
         case 'pause':
             save_settings(['paused' => $p('paused') === '1' ? '1' : '0']); back($self);
+        case 'selfupdate':
+            [$okU, $msgU] = self_update();
+            flash($okU ? 'ok' : 'error', $msgU); back($self . '#settings');
         case 'password':
             if (strlen($p('new_password')) < 6) { flash('error', 'Choose a password of at least 6 characters'); back($self . '#settings'); }
             save_settings(['admin_hash' => password_hash($p('new_password'), PASSWORD_DEFAULT)]);
@@ -275,6 +278,8 @@ code.cmd{display:block;background:#0f172a;color:#e2e8f0;padding:10px;border-radi
 
   <div class="card" id="settings">
     <h2>Settings</h2>
+    <form method="post" class="row" style="float:right"><?= $csrf ?><input type="hidden" name="action" value="selfupdate"><button class="btn-s btn-g">⟳ Update bot</button></form>
+    <p class="hint">Version <?= h(BOT_VERSION) ?></p>
     <p class="sub">Timer: <?= $cronOk ? '✓ running (last check ' . h(time_pk((int)$s['last_tick_at'])) . ': ' . h($s['last_tick_msg']) . ')' : 'not running yet, see the yellow box above' ?>.</p>
     <form method="post" class="row"><?= $csrf ?><input type="hidden" name="action" value="password">
       <div style="flex:1;min-width:200px"><label>Change this page's password</label><input type="password" name="new_password" minlength="6" required></div><button class="btn-g">Change password</button></form>

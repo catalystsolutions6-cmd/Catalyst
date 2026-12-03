@@ -21,7 +21,7 @@ const ZOHO_HOSTS = [
     'smtppro.zoho.com.au', 'smtp.zoho.com.au',
 ];
 const BREVO_HOST = 'smtp-relay.brevo.com';
-const BOT_VERSION = '2026-12-03.7';
+const BOT_VERSION = '2026-12-03.8';
 const BREVO_API = 'api.brevo.com'; // smtp_host value when sending with a Brevo API key (HTTPS, never blocked by hosting)
 // "Update bot" button downloads the latest files from here.
 const UPDATE_BASE = 'https://raw.githubusercontent.com/catalystsolutions6-cmd/Catalyst/claude/project-thread-2xumzf/email-bot-hostinger/source/';
@@ -69,6 +69,7 @@ const DEFAULTS = [
     'from_email' => '', 'from_name' => '', 'smtp_host' => '', 'smtp_pass' => '',
     'provider' => 'zoho', 'smtp_user' => '', // provider: zoho (paid Zoho plan) | brevo (free, 300 emails/day)
     'subject' => '', 'body' => '', 'add_unsub' => '1',
+    'personal' => '0', // 1 = "personal style": no poster, plain look, no unsubscribe link (helps stay out of Gmail Promotions)
     'body_html' => '', // formatted message from the editor; body keeps a plain-text copy
     'start_hour' => '10', 'end_hour' => '21', 'gap' => '5',
     'poster' => '', 'poster_link' => '', // banner image shown at the top of every email (file in media/)
@@ -382,18 +383,26 @@ function send_template(array $s, string $email, ?string $name): void
     $rich = trim($s['body_html']) !== '';
     $bodyHtml = $rich ? fill_html($s['body_html'], $email, $name) : nl2br(h(fill($s['body'], $email, $name)));
     $text = $rich ? html_to_text($bodyHtml) : fill($s['body'], $email, $name);
-    $unsub = $s['add_unsub'] === '1' && $s['base_url'] !== '';
+    $personal = $s['personal'] === '1';
+    $unsub = !$personal && $s['add_unsub'] === '1' && $s['base_url'] !== '';
     $link = $unsub ? unsub_link($s, $email) : '';
     $brevo = $s['provider'] === 'brevo';
-    $pu = poster_url($s);
+    $pu = $personal ? '' : poster_url($s);
     $poster = '';
     if ($pu !== '') {
         $img = '<img src="' . h($pu) . '" width="600" alt="' . h($s['from_name']) . '" style="display:block;width:100%;max-width:600px;height:auto;border:0;margin:0 0 18px">';
         $poster = $s['poster_link'] !== '' ? '<a href="' . h($s['poster_link']) . '">' . $img . '</a>' : $img;
     }
-    $html = '<div style="max-width:600px;font-family:Arial,sans-serif;font-size:14px;line-height:1.6;color:#111">' . $poster . $bodyHtml . '</div>'
-        . ($unsub ? '<p style="margin-top:28px;font-family:Arial,sans-serif;font-size:12px;color:#888">Don\'t want these emails? <a href="' . h($link) . '" style="color:#888">Unsubscribe</a></p>' : '');
-    $plain = $text . ($unsub ? "\n\n--\nDon't want these emails? Unsubscribe: $link" : '');
+    $optout = "If you'd rather not hear from us, just reply and let us know.";
+    if ($personal) {
+        // Looks like a normal one-to-one email: no wrapper styling, no banner, no unsubscribe link.
+        $html = '<div>' . $bodyHtml . '</div>' . ($s['add_unsub'] === '1' ? '<p style="color:#777">' . h($optout) . '</p>' : '');
+        $plain = $text . ($s['add_unsub'] === '1' ? "\n\n$optout" : '');
+    } else {
+        $html = '<div style="max-width:600px;font-family:Arial,sans-serif;font-size:14px;line-height:1.6;color:#111">' . $poster . $bodyHtml . '</div>'
+            . ($unsub ? '<p style="margin-top:28px;font-family:Arial,sans-serif;font-size:12px;color:#888">Don\'t want these emails? <a href="' . h($link) . '" style="color:#888">Unsubscribe</a></p>' : '');
+        $plain = $text . ($unsub ? "\n\n--\nDon't want these emails? Unsubscribe: $link" : '');
+    }
     if ($brevo && is_brevo_api_key($s['smtp_pass'])) {
         $sender = ['email' => $s['from_email']] + ($s['from_name'] !== '' ? ['name' => $s['from_name']] : []);
         $msg = ['sender' => $sender, 'replyTo' => $sender, 'to' => [['email' => $email] + ($name ? ['name' => $name] : [])],

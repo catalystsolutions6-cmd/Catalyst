@@ -67,7 +67,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $html = sanitize_html((string)($_POST['body_html'] ?? ''));
             $body = html_to_text($html);
             if ($subject === '' || $body === '') { flash('error', 'Write both the subject and the message', ['subject' => $subject, 'body_html' => $html]); back($self . '#template'); }
-            save_settings(['subject' => $subject, 'body' => $body, 'body_html' => $html, 'add_unsub' => isset($_POST['add_unsub']) ? '1' : '0']);
+            save_settings(['subject' => $subject, 'body' => $body, 'body_html' => $html, 'add_unsub' => isset($_POST['add_unsub']) ? '1' : '0', 'personal' => ($_POST['style'] ?? '') === 'personal' ? '1' : '0']);
             $pErr = update_poster(settings(), isset($_POST['remove_poster']), (string)($_POST['poster_link'] ?? ''));
             [$added, $errs] = update_attachments(settings(), array_map('strval', (array)($_POST['remove_files'] ?? [])));
             if ($pErr) $errs[] = $pErr;
@@ -132,6 +132,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         case 'selfupdate':
             [$okU, $msgU] = self_update();
             flash($okU ? 'ok' : 'error', $msgU); back($self . '#settings');
+        case 'blocklist':
+            [$ok] = parse_list((string)($_POST['blocked'] ?? ''));
+            $pdo = db(); $pdo->beginTransaction();
+            $pdo->exec('DELETE FROM unsubscribes');
+            $ins = $pdo->prepare('INSERT OR IGNORE INTO unsubscribes(email, created_at) VALUES(?, ?)');
+            foreach ($ok as $r) $ins->execute([$r['email'], time()]);
+            $pdo->exec('UPDATE recipients SET status = "skipped", error = "On the do-not-email list" WHERE status = "queued" AND email IN (SELECT email FROM unsubscribes)');
+            $pdo->commit();
+            flash('ok', 'Do-not-email list saved (' . count($ok) . ' addresses).'); back($self . '#settings');
         case 'password':
             if (strlen($p('new_password')) < 6) { flash('error', 'Choose a password of at least 6 characters'); back($self . '#settings'); }
             save_settings(['admin_hash' => password_hash($p('new_password'), PASSWORD_DEFAULT)]);
@@ -248,6 +257,12 @@ code.cmd{display:block;background:#0f172a;color:#e2e8f0;padding:10px;border-radi
       <h2>2. Email template</h2><p class="sub">Write it once. Change it any time.</p>
       <form method="post" id="tplform" enctype="multipart/form-data"><?= $csrf ?><input type="hidden" name="action" value="template">
         <label>Subject</label><input type="text" name="subject" required value="<?= $v('subject', $s['subject']) ?>" placeholder="e.g. Quick question, {first_name}">
+        <?php $pers = $s['personal'] === '1'; ?>
+        <label>Email style</label>
+        <div class="atts">
+          <label style="font-weight:400;margin:2px 0"><input type="radio" name="style" value="designed" <?= $pers ? '' : 'checked' ?>> <b>Designed</b>: poster on top + unsubscribe link (looks like a newsletter; Gmail usually puts these in <i>Promotions</i>)</label>
+          <label style="font-weight:400;margin:2px 0"><input type="radio" name="style" value="personal" <?= $pers ? 'checked' : '' ?>> <b>Personal</b>: looks like a normal email typed by you, no poster (best chance of reaching the <i>Primary</i> inbox)</label>
+        </div>
         <?php $pu = poster_url($s); ?>
         <label>🖼️ Poster / banner (shown at the top of every email)</label>
         <div class="atts">
@@ -284,7 +299,7 @@ code.cmd{display:block;background:#0f172a;color:#e2e8f0;padding:10px;border-radi
         </div>
         <label style="font-weight:400;margin-top:8px">Add files: <input type="file" name="files[]" multiple accept=".<?= implode(',.', ATTACH_TYPES) ?>"></label>
         <div class="hint">PDF, Word, Excel, PowerPoint, images or zip, up to <?= h(human_size(ATTACH_MAX_TOTAL)) ?> in total. Choose files, then press <b>Save template</b>: they stay saved until you tick "remove".</div>
-        <label style="font-weight:400"><input type="checkbox" name="add_unsub" <?= $s['add_unsub'] === '1' ? 'checked' : '' ?>> Add an "Unsubscribe" link at the bottom (recommended, keeps you out of spam)</label>
+        <label style="font-weight:400"><input type="checkbox" name="add_unsub" <?= $s['add_unsub'] === '1' ? 'checked' : '' ?>> Add an opt-out line at the bottom (Designed: "Unsubscribe" link. Personal: "just reply and let us know")</label>
         <button>Save template</button>
       </form>
       <hr style="border:0;border-top:1px solid #e2e8f0;margin:18px 0 6px">
@@ -345,6 +360,12 @@ code.cmd{display:block;background:#0f172a;color:#e2e8f0;padding:10px;border-radi
     <form method="post" class="row" style="float:right"><?= $csrf ?><input type="hidden" name="action" value="selfupdate"><button class="btn-s btn-g">⟳ Update bot</button></form>
     <p class="hint">Version <?= h(BOT_VERSION) ?></p>
     <p class="sub">Timer: <?= $cronOk ? '✓ running (last check ' . h(time_pk((int)$s['last_tick_at'])) . ': ' . h($s['last_tick_msg']) . ')' : 'not running yet, see the yellow box above' ?>.</p>
+    <?php $blocked = implode("\n", array_column(db()->query('SELECT email FROM unsubscribes ORDER BY email')->fetchAll(), 'email')); ?>
+    <form method="post"><?= $csrf ?><input type="hidden" name="action" value="blocklist">
+      <label>Do-not-email list</label>
+      <textarea name="blocked" class="mono" style="min-height:90px" placeholder="people who replied 'stop' or unsubscribed, one per line"><?= h($blocked) ?></textarea>
+      <div class="hint">The bot never emails these addresses. People who click "Unsubscribe" are added automatically; add anyone who replies asking to stop.</div>
+      <button class="btn-g">Save list</button></form>
     <form method="post" class="row"><?= $csrf ?><input type="hidden" name="action" value="password">
       <div style="flex:1;min-width:200px"><label>Change this page's password</label><input type="password" name="new_password" minlength="6" required></div><button class="btn-g">Change password</button></form>
     <p class="hint" style="margin-top:14px">Cron command (Hostinger → Advanced → Cron Jobs → Custom, every minute):</p><code class="cmd"><?= h($cronCmd) ?></code>

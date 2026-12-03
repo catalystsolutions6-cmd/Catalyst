@@ -41,15 +41,24 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         case 'logout':
             $_SESSION = []; session_destroy(); back($self);
         case 'connect':
+            $provider = $p('provider') === 'brevo' ? 'brevo' : 'zoho';
             $email = strtolower($p('from_email'));
+            $login = $p('smtp_user');
             $typed = preg_replace('/\s+/', '', (string)($_POST['smtp_pass'] ?? ''));
-            $pass = $typed !== '' ? $typed : ($email === $s['from_email'] ? $s['smtp_pass'] : '');
-            $vals = ['from_email' => $email, 'from_name' => $p('from_name')];
-            if (!filter_var($email, FILTER_VALIDATE_EMAIL)) { flash('error', 'Enter your Zoho email address', $vals); back($self . '#zoho'); }
+            $same = $provider === $s['provider'] && $email === $s['from_email'] && ($provider === 'zoho' || $login === $s['smtp_user']);
+            $pass = $typed !== '' ? $typed : ($same ? $s['smtp_pass'] : '');
+            $vals = ['from_email' => $email, 'from_name' => $p('from_name'), 'smtp_user' => $login, 'provider' => $provider];
+            if (!filter_var($email, FILTER_VALIDATE_EMAIL)) { flash('error', 'Enter your email address (the one people will see and reply to)', $vals); back($self . '#zoho'); }
+            if ($provider === 'brevo') {
+                if ($login === '' || $pass === '') { flash('error', 'Paste the Brevo SMTP login and SMTP key', $vals); back($self . '#zoho'); }
+                if ($err = check_brevo($login, $pass)) { flash('error', $err, $vals); back($self . '#zoho'); }
+                save_settings(['provider' => 'brevo', 'from_email' => $email, 'from_name' => $p('from_name'), 'smtp_user' => $login, 'smtp_pass' => $pass, 'smtp_host' => BREVO_HOST]);
+                flash('ok', 'Connected to Brevo. Now press "Send test email now" to check that Brevo accepts your sender address.'); back($self . '#zoho');
+            }
             if ($pass === '') { flash('error', 'Paste the Zoho app password', $vals); back($self . '#zoho'); }
             [$host, $err] = find_working_host($email, $pass);
             if (!$host) { flash('error', $err, $vals); back($self . '#zoho'); }
-            save_settings(['from_email' => $email, 'from_name' => $p('from_name'), 'smtp_pass' => $pass, 'smtp_host' => $host]);
+            save_settings(['provider' => 'zoho', 'from_email' => $email, 'from_name' => $p('from_name'), 'smtp_user' => '', 'smtp_pass' => $pass, 'smtp_host' => $host]);
             flash('ok', "Connected to Zoho ($host)."); back($self . '#zoho');
         case 'template':
             $subject = $p('subject'); $body = str_replace("\r\n", "\n", $p('body'));
@@ -180,7 +189,7 @@ code.cmd{display:block;background:#0f172a;color:#e2e8f0;padding:10px;border-radi
 <main>
   <?= $note ?>
   <div class="note <?= $paused || $nr ? 'warn' : 'ok' ?>"><b><?= h($status) ?></b>
-    <div class="hint">Every day at <?= $start ?>:00 AM Pakistan time the bot sends your template to that day's list, one person every <?= $gap ?> minutes, from your Zoho Mail. Sent emails appear in your Zoho "Sent" folder and replies come to your Zoho inbox.</div></div>
+    <div class="hint">Every day at <?= $start ?>:00 AM Pakistan time the bot sends your template to that day's list, one person every <?= $gap ?> minutes, <?= $s['provider'] === 'brevo' ? 'through Brevo with your address as the sender. Replies come to your Zoho inbox; sent emails are listed below (and in Brevo), not in Zoho "Sent".' : 'from your Zoho Mail. Sent emails appear in your Zoho "Sent" folder and replies come to your Zoho inbox.' ?></div></div>
   <?php if (!$cronOk): ?>
   <div class="note warn"><b>The timer (cron job) is not running yet<?= (int)$s['last_tick_at'] ? ': last run ' . h(time_pk((int)$s['last_tick_at'])) : '' ?>.</b>
     In Hostinger hPanel go to <b>Advanced → Cron Jobs</b>, choose <b>Custom</b>, paste the command below, set it to run <b>every minute</b> (all five boxes <code>*</code>) and save.
@@ -190,7 +199,7 @@ code.cmd{display:block;background:#0f172a;color:#e2e8f0;padding:10px;border-radi
   <div class="stats">
     <div class="stat"><small>Sent today</small><div><?= $sentToday ?></div></div>
     <div class="stat"><small>Waiting (today)</small><div><?= $waitingNow ?></div></div>
-    <div class="stat"><small>Zoho</small><div><?= $s['smtp_host'] ? 'Connected' : 'Not connected' ?></div><span class="hint"><?= h($s['from_email']) ?></span></div>
+    <div class="stat"><small>Sending through</small><div><?= $s['smtp_host'] ? ($s['provider'] === 'brevo' ? 'Brevo' : 'Zoho') : 'Not connected' ?></div><span class="hint"><?= h($s['from_email']) ?></span></div>
   </div>
 
   <div class="grid">
@@ -219,17 +228,26 @@ code.cmd{display:block;background:#0f172a;color:#e2e8f0;padding:10px;border-radi
     </div>
   </div>
 
+  <?php $prov = $fVals['provider'] ?? $s['provider']; $isB = $prov === 'brevo'; ?>
   <div class="card" id="zoho" style="margin-top:20px">
-    <h2>3. Zoho Mail connection</h2><p class="sub">Use an app password from Zoho (accounts.zoho.com → Security → App Passwords), not your normal password.</p>
+    <h2>3. Email sending connection</h2>
+    <p class="sub">Emails go out with your address as the sender, and replies come to your Zoho inbox either way.</p>
     <form method="post"><?= $csrf ?><input type="hidden" name="action" value="connect">
+      <label style="font-weight:400"><input type="radio" name="provider" value="brevo" <?= $isB ? 'checked' : '' ?> onchange="sw()"> <b>Brevo</b>: free, up to 300 emails a day (use this with Zoho's free plan)</label>
+      <label style="font-weight:400;margin-top:4px"><input type="radio" name="provider" value="zoho" <?= $isB ? '' : 'checked' ?> onchange="sw()"> <b>Zoho Mail</b>: needs a paid Zoho plan (Mail Lite or higher)</label>
       <div class="grid" style="gap:12px">
-        <div><label>Your Zoho email</label><input type="email" name="from_email" required value="<?= $v('from_email', $s['from_email']) ?>" placeholder="you@catsols.com"></div>
+        <div><label>Your email (sender)</label><input type="email" name="from_email" required value="<?= $v('from_email', $s['from_email']) ?>" placeholder="you@catsols.com"></div>
         <div><label>Sender name</label><input type="text" name="from_name" value="<?= $v('from_name', $s['from_name']) ?>" placeholder="e.g. Catalyst Solutions"></div>
       </div>
-      <label>Zoho app password <?= $s['smtp_host'] ? '(saved; leave empty to keep it)' : '' ?></label>
-      <input type="password" name="smtp_pass" class="mono" autocomplete="off" placeholder="<?= $s['smtp_host'] ? '••••••••••••' : 'paste the app password' ?>">
-      <button><?= $s['smtp_host'] ? 'Save & re-check' : 'Connect Zoho' ?></button>
+      <div id="b-fields" style="<?= $isB ? '' : 'display:none' ?>">
+        <label>Brevo SMTP login</label><input type="text" name="smtp_user" class="mono" value="<?= $v('smtp_user', $s['smtp_user']) ?>" placeholder="e.g. 8a1b2c001@smtp-brevo.com">
+        <div class="hint">In Brevo: top-right menu → SMTP &amp; API → SMTP tab. Copy "Login" and generate an SMTP key.</div>
+      </div>
+      <label><span id="pw-label"><?= $isB ? 'Brevo SMTP key' : 'Zoho app password' ?></span> <?= $s['smtp_host'] ? '(saved; leave empty to keep it)' : '' ?></label>
+      <input type="password" name="smtp_pass" class="mono" autocomplete="off" placeholder="<?= $s['smtp_host'] ? '••••••••••••' : 'paste it here' ?>">
+      <button><?= $s['smtp_host'] ? 'Save & re-check' : 'Connect' ?></button>
     </form>
+    <script>function sw(){var b=document.querySelector('input[name=provider][value=brevo]').checked;document.getElementById('b-fields').style.display=b?'':'none';document.getElementById('pw-label').textContent=b?'Brevo SMTP key':'Zoho app password';}</script>
   </div>
 
   <div id="lists">

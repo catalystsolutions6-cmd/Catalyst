@@ -20,9 +20,11 @@ const ZOHO_HOSTS = [
     'smtppro.zoho.eu', 'smtp.zoho.eu',
     'smtppro.zoho.com.au', 'smtp.zoho.com.au',
 ];
+const BREVO_HOST = 'smtp-relay.brevo.com';
 const DEFAULTS = [
     'admin_hash' => '', 'secret' => '', 'base_url' => '',
     'from_email' => '', 'from_name' => '', 'smtp_host' => '', 'smtp_pass' => '',
+    'provider' => 'zoho', 'smtp_user' => '', // provider: zoho (paid Zoho plan) | brevo (free, 300 emails/day)
     'subject' => '', 'body' => '', 'add_unsub' => '1',
     'start_hour' => '10', 'end_hour' => '21', 'gap' => '5',
     'paused' => '0', 'last_send_at' => '0', 'last_tick_at' => '0', 'last_tick_msg' => '',
@@ -77,8 +79,9 @@ function h(?string $s): string { return htmlspecialchars((string)$s, ENT_QUOTES,
 
 function friendly_error(string $msg): string
 {
+    if (preg_match('/sender.{0,80}(not valid|not verified|validate)|validate your sender/i', $msg)) return 'Brevo has not verified this sender address yet. In Brevo go to Senders, Domains & Dedicated IPs > Senders and verify it (or authenticate the domain), then try again.';
     if (preg_match('/535|auth|credentials|Could not authenticate|Invalid login/i', $msg))
-        return "Zoho did not accept the email + app password. Check the address, make a new app password, and paste it without spaces. (Zoho's Forever Free plan does not allow sending from apps; it needs a paid plan such as Mail Lite.)";
+        return "The mail server did not accept the login. For Zoho: check the address, make a new app password, and paste it without spaces. (Zoho's Forever Free plan does not allow sending from apps: use the free Brevo option instead.)";
     if (preg_match('/timed out|timeout|Connection refused|could not connect|Failed to connect/i', $msg))
         return "Could not reach Zoho's mail server from this hosting. Try again in a minute; if it keeps happening, ask Hostinger support to allow outgoing SMTP on port 465.";
     if (preg_match('/550|554|blocked|limit|exceeded/i', $msg)) return 'Zoho refused the email (often a sending limit or blocked account): ' . substr($msg, 0, 200);
@@ -98,10 +101,26 @@ function mailer(string $host, string $user, string $pass): PHPMailer
     if ($test) {
         [$th, $tp] = explode(':', $test);
         $m->Host = $th; $m->Port = (int)$tp; $m->SMTPSecure = ''; $m->SMTPAutoTLS = false;
+    } elseif ($host === BREVO_HOST) {
+        $m->Host = $host; $m->Port = 587; $m->SMTPSecure = PHPMailer::ENCRYPTION_STARTTLS;
     } else {
         $m->Host = $host; $m->Port = 465; $m->SMTPSecure = PHPMailer::ENCRYPTION_SMTPS;
     }
     return $m;
+}
+
+/** Log in to Brevo's SMTP relay; returns null when OK, else an error. */
+function check_brevo(string $login, string $key): ?string
+{
+    $m = mailer(BREVO_HOST, $login, $key);
+    try {
+        if ($m->smtpConnect()) { $m->smtpClose(); return null; }
+        return 'Could not log in to Brevo.';
+    } catch (Throwable $e) {
+        $msg = $e->getMessage();
+        if (preg_match('/authenticate|535|auth/i', $msg)) return 'Brevo did not accept the SMTP login + key. In Brevo open "SMTP & API" > SMTP tab, copy the Login (looks like 1234abc@smtp-brevo.com) and generate a new SMTP key.';
+        return friendly_error($msg);
+    } finally { $m->smtpClose(); }
 }
 
 /** Log in to Zoho; returns [host, null] or [null, error]. */
@@ -148,8 +167,10 @@ function send_template(array $s, string $email, ?string $name): void
     $text = fill($s['body'], $email, $name);
     $unsub = $s['add_unsub'] === '1' && $s['base_url'] !== '';
     $link = $unsub ? unsub_link($s, $email) : '';
-    $m = mailer($s['smtp_host'], $s['from_email'], $s['smtp_pass']);
+    $brevo = $s['provider'] === 'brevo';
+    $m = mailer($s['smtp_host'], $brevo ? $s['smtp_user'] : $s['from_email'], $s['smtp_pass']);
     $m->setFrom($s['from_email'], $s['from_name']);
+    $m->addReplyTo($s['from_email'], $s['from_name']); // replies always come back to the Zoho inbox
     $m->addAddress($email, (string)$name);
     $m->Subject = $subject;
     $m->isHTML(true);
@@ -162,7 +183,7 @@ function send_template(array $s, string $email, ?string $name): void
 
 function not_ready(array $s): ?string
 {
-    if ($s['from_email'] === '' || $s['smtp_pass'] === '' || $s['smtp_host'] === '') return 'Zoho is not connected yet';
+    if ($s['from_email'] === '' || $s['smtp_pass'] === '' || $s['smtp_host'] === '') return 'Email sending is not connected yet';
     if (trim($s['subject']) === '' || trim($s['body']) === '') return 'The email template is empty';
     return null;
 }

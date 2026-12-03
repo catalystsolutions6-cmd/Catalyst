@@ -68,7 +68,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $body = html_to_text($html);
             if ($subject === '' || $body === '') { flash('error', 'Write both the subject and the message', ['subject' => $subject, 'body_html' => $html]); back($self . '#template'); }
             save_settings(['subject' => $subject, 'body' => $body, 'body_html' => $html, 'add_unsub' => isset($_POST['add_unsub']) ? '1' : '0']);
-            flash('ok', 'Template saved. It will be used for every email from now on.'); back($self . '#template');
+            [$added, $errs] = update_attachments(settings(), array_map('strval', (array)($_POST['remove_files'] ?? [])));
+            $cnt = count(attachments(settings()));
+            $msgT = 'Template saved' . ($added ? ' with ' . implode(', ', $added) : '') . '. Every automatic email will use it' . ($cnt ? " with $cnt attachment" . ($cnt > 1 ? 's' : '') : '') . '.';
+            flash($errs ? 'error' : 'ok', $msgT . ($errs ? ' Not attached: ' . implode('. ', $errs) : '')); back($self . '#template');
         case 'test':
             $s = settings();
             if ($nr = not_ready($s)) { flash('error', $nr); back($self . '#template'); }
@@ -111,25 +114,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         case 'pause':
             save_settings(['paused' => $p('paused') === '1' ? '1' : '0']); back($self);
         case 'attach':
-            $list = attachments($s); $total = array_sum(array_column($list, 'size')); $added = []; $errs = [];
-            $f = $_FILES['files'] ?? null;
-            $n = $f ? count((array)$f['name']) : 0;
-            for ($i = 0; $i < $n; $i++) {
-                $orig = (string)$f['name'][$i];
-                if ($orig === '') continue;
-                if ((int)$f['error'][$i] !== UPLOAD_ERR_OK) { $errs[] = "$orig: upload failed (file too big for the hosting?)"; continue; }
-                $ext = strtolower(pathinfo($orig, PATHINFO_EXTENSION));
-                if (!in_array($ext, ATTACH_TYPES, true)) { $errs[] = "$orig: this file type is not allowed"; continue; }
-                $size = (int)$f['size'][$i];
-                if ($total + $size > ATTACH_MAX_TOTAL) { $errs[] = "$orig: all attachments together must stay under " . human_size(ATTACH_MAX_TOTAL); continue; }
-                $name = trim(preg_replace('/[^\w.\- ()]+/u', '_', basename($orig))) ?: "file.$ext";
-                $file = bin2hex(random_bytes(8)) . '.' . $ext;
-                if (!move_uploaded_file($f['tmp_name'][$i], attach_dir() . '/' . $file)) { $errs[] = "$orig: could not save"; continue; }
-                $list[] = ['file' => $file, 'name' => $name, 'size' => $size]; $total += $size; $added[] = $name;
-            }
-            save_settings(['attachments' => json_encode(array_map(fn($a) => ['file' => $a['file'], 'name' => $a['name'], 'size' => $a['size']], $list))]);
+            [$added, $errs] = update_attachments($s);
             if ($errs) flash('error', ($added ? 'Added ' . implode(', ', $added) . '. ' : '') . implode('. ', $errs));
-            elseif ($added) flash('ok', 'Attached ' . implode(', ', $added) . '. Every email will include ' . (count($list) === 1 ? 'it' : 'these files') . '.');
+            elseif ($added) flash('ok', 'Attached ' . implode(', ', $added) . '. Every email will include it.');
             else flash('error', 'Choose a file first');
             back($self . '#template');
         case 'detach':
@@ -181,6 +168,7 @@ button,.btn{display:inline-block;border:0;border-radius:8px;padding:10px 16px;fo
 .tbc input{width:22px;height:18px;border:0;padding:0;background:none}
 .editor{min-height:200px;border:1px solid #cbd5e1;border-radius:0 0 8px 8px;padding:10px;background:#fff;line-height:1.6;outline:none;overflow-wrap:anywhere}
 .editor:focus{border-color:#1559b3}.editor:empty:before{content:attr(data-ph);color:#94a3b8}.editor a{color:#1559b3}
+.atts{border:1px solid #e2e8f0;border-radius:8px;padding:6px 10px;background:#f8fafc}.att{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:4px 0}
 code.cmd{display:block;background:#0f172a;color:#e2e8f0;padding:10px;border-radius:8px;word-break:break-all;margin-top:6px}
 .login{max-width:380px;margin:12vh auto}
 </style></head><body>
@@ -231,7 +219,7 @@ code.cmd{display:block;background:#0f172a;color:#e2e8f0;padding:10px;border-radi
 <main>
   <?= $note ?>
   <div class="note <?= $paused || $nr ? 'warn' : 'ok' ?>"><b><?= h($status) ?></b>
-    <div class="hint">Every day at <?= $start ?>:00 AM Pakistan time the bot sends your template to that day's list, one person every <?= $gap ?> minutes, <?= $s['provider'] === 'brevo' ? 'through Brevo with your address as the sender. Replies come to your Zoho inbox; sent emails are listed below (and in Brevo), not in Zoho "Sent".' : 'from your Zoho Mail. Sent emails appear in your Zoho "Sent" folder and replies come to your Zoho inbox.' ?></div></div>
+    <div class="hint">Every day at <?= $start ?>:00 AM Pakistan time the bot sends your template to that day's list, one person every <?= $gap ?> minutes, <?= $s['provider'] === 'brevo' ? 'through Brevo with your address as the sender. Replies come to your Zoho inbox; sent emails are listed below (and in Brevo), not in Zoho "Sent".' : 'from your Zoho Mail. Sent emails appear in your Zoho "Sent" folder and replies come to your Zoho inbox.' ?> <?php $sa = attachments($s); if ($sa) echo '📎 Each email includes ' . count($sa) . ' attachment' . (count($sa) > 1 ? 's' : '') . ': ' . h(implode(', ', array_column($sa, 'name'))) . '.'; ?></div></div>
   <?php if (!$cronOk): ?>
   <div class="note warn"><b>The timer (cron job) is not running yet<?= (int)$s['last_tick_at'] ? ': last run ' . h(time_pk((int)$s['last_tick_at'])) : '' ?>.</b>
     In Hostinger hPanel go to <b>Advanced → Cron Jobs</b>, choose <b>Custom</b>, paste the command below, set it to run <b>every minute</b> (all five boxes <code>*</code>) and save.
@@ -256,7 +244,7 @@ code.cmd{display:block;background:#0f172a;color:#e2e8f0;padding:10px;border-radi
     </div>
     <div class="card" id="template">
       <h2>2. Email template</h2><p class="sub">Write it once. Change it any time.</p>
-      <form method="post" id="tplform"><?= $csrf ?><input type="hidden" name="action" value="template">
+      <form method="post" id="tplform" enctype="multipart/form-data"><?= $csrf ?><input type="hidden" name="action" value="template">
         <label>Subject</label><input type="text" name="subject" required value="<?= $v('subject', $s['subject']) ?>" placeholder="e.g. Quick question, {first_name}">
         <label>Message</label>
         <?php $edHtml = $fVals['body_html'] ?? ($s['body_html'] !== '' ? $s['body_html'] : nl2br(h($s['body']))); ?>
@@ -273,21 +261,20 @@ code.cmd{display:block;background:#0f172a;color:#e2e8f0;padding:10px;border-radi
         <input type="hidden" name="body_html" id="body_html">
         <div class="hint">Select words, then press <b>B</b> (bold), <i>I</i> (italic) or <u>U</u> (underline). Shortcuts: Ctrl+B, Ctrl+I, Ctrl+U.</div>
         <div class="hint">Optional: {name}, {first_name} and {email} are replaced for each person (if no name was given, it says "there").</div>
+        <?php $atts = attachments($s); ?>
+        <label>📎 Attachments: saved, and sent with <u>every</u> automatic email</label>
+        <div class="atts">
+        <?php foreach ($atts as $a): ?>
+          <div class="att"><span>📎 <b><?= h($a['name']) ?></b> <span class="hint">(<?= h(human_size((int)$a['size'])) ?>)</span></span>
+            <label class="hint" style="margin:0;font-weight:400;color:#dc2626"><input type="checkbox" name="remove_files[]" value="<?= h($a['file']) ?>"> remove</label></div>
+        <?php endforeach; ?>
+        <?php if (!$atts): ?><div class="hint">No attachments saved yet.</div><?php endif; ?>
+        </div>
+        <label style="font-weight:400;margin-top:8px">Add files: <input type="file" name="files[]" multiple accept=".<?= implode(',.', ATTACH_TYPES) ?>"></label>
+        <div class="hint">PDF, Word, Excel, PowerPoint, images or zip, up to <?= h(human_size(ATTACH_MAX_TOTAL)) ?> in total. Choose files, then press <b>Save template</b>: they stay saved until you tick "remove".</div>
         <label style="font-weight:400"><input type="checkbox" name="add_unsub" <?= $s['add_unsub'] === '1' ? 'checked' : '' ?>> Add an "Unsubscribe" link at the bottom (recommended, keeps you out of spam)</label>
         <button>Save template</button>
       </form>
-      <hr style="border:0;border-top:1px solid #e2e8f0;margin:18px 0 6px">
-      <?php $atts = attachments($s); ?>
-      <label>Attachments (sent with every email)</label>
-      <?php foreach ($atts as $a): ?>
-        <form method="post" class="row" style="justify-content:space-between;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;margin-bottom:6px"><?= $csrf ?><input type="hidden" name="action" value="detach"><input type="hidden" name="file" value="<?= h($a['file']) ?>">
-          <span>📎 <?= h($a['name']) ?> <span class="hint">(<?= h(human_size((int)$a['size'])) ?>)</span></span><button class="link">Remove</button></form>
-      <?php endforeach; ?>
-      <?php if (!$atts): ?><div class="hint">No attachments.</div><?php endif; ?>
-      <form method="post" enctype="multipart/form-data" class="row"><?= $csrf ?><input type="hidden" name="action" value="attach">
-        <input type="file" name="files[]" multiple accept=".<?= implode(',.', ATTACH_TYPES) ?>" style="flex:1;min-width:200px;margin-top:8px">
-        <button class="btn-g">Attach</button></form>
-      <div class="hint">PDF, Word, Excel, PowerPoint, images or zip. Up to <?= h(human_size(ATTACH_MAX_TOTAL)) ?> in total. Tip: smaller emails are less likely to go to spam.</div>
       <hr style="border:0;border-top:1px solid #e2e8f0;margin:18px 0 6px">
       <form method="post" class="row"><?= $csrf ?><input type="hidden" name="action" value="test">
         <div style="flex:1;min-width:200px"><label>Send a test to</label><input type="email" name="to" placeholder="<?= h($s['from_email'] ?: 'your email') ?>"></div>

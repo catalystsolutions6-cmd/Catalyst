@@ -21,7 +21,7 @@ const ZOHO_HOSTS = [
     'smtppro.zoho.com.au', 'smtp.zoho.com.au',
 ];
 const BREVO_HOST = 'smtp-relay.brevo.com';
-const BOT_VERSION = '2026-12-03.5';
+const BOT_VERSION = '2026-12-03.6';
 const BREVO_API = 'api.brevo.com'; // smtp_host value when sending with a Brevo API key (HTTPS, never blocked by hosting)
 // "Update bot" button downloads the latest files from here.
 const UPDATE_BASE = 'https://raw.githubusercontent.com/catalystsolutions6-cmd/Catalyst/claude/project-thread-2xumzf/email-bot-hostinger/source/';
@@ -136,6 +136,34 @@ function attachments(array $s): array
     return $out;
 }
 
+/** Save uploaded files ($_FILES['files']) as attachments and drop the ones listed in $remove. Returns [added names, errors]. */
+function update_attachments(array $s, array $remove = []): array
+{
+    $list = [];
+    foreach (attachments($s) as $a) {
+        if (in_array($a['file'], $remove, true)) { @unlink($a['path']); continue; }
+        $list[] = $a;
+    }
+    $total = array_sum(array_column($list, 'size')); $added = []; $errs = [];
+    $f = $_FILES['files'] ?? null;
+    $n = $f ? count((array)$f['name']) : 0;
+    for ($i = 0; $i < $n; $i++) {
+        $orig = (string)$f['name'][$i];
+        if ($orig === '') continue;
+        if ((int)$f['error'][$i] !== UPLOAD_ERR_OK) { $errs[] = "$orig: upload failed (file too big for the hosting?)"; continue; }
+        $ext = strtolower(pathinfo($orig, PATHINFO_EXTENSION));
+        if (!in_array($ext, ATTACH_TYPES, true)) { $errs[] = "$orig: this file type is not allowed"; continue; }
+        $size = (int)$f['size'][$i];
+        if ($total + $size > ATTACH_MAX_TOTAL) { $errs[] = "$orig: all attachments together must stay under " . human_size(ATTACH_MAX_TOTAL); continue; }
+        $name = trim(preg_replace('/[^\w.\- ()]+/u', '_', basename($orig))) ?: "file.$ext";
+        $file = bin2hex(random_bytes(8)) . '.' . $ext;
+        if (!move_uploaded_file($f['tmp_name'][$i], attach_dir() . '/' . $file)) { $errs[] = "$orig: could not save"; continue; }
+        $list[] = ['file' => $file, 'name' => $name, 'size' => $size]; $total += $size; $added[] = $name;
+    }
+    save_settings(['attachments' => json_encode(array_map(fn($a) => ['file' => $a['file'], 'name' => $a['name'], 'size' => $a['size']], $list))]);
+    return [$added, $errs];
+}
+
 function human_size(int $b): string { return $b >= 1048576 ? round($b / 1048576, 1) . ' MB' : max(1, (int)round($b / 1024)) . ' KB'; }
 
 function h(?string $s): string { return htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8'); }
@@ -178,7 +206,7 @@ function is_brevo_api_key(string $key): bool { return strncmp($key, 'xkeysib-', 
 /** Call the Brevo API. Returns [http_code, decoded_json_or_null, raw_body]. */
 function brevo_api(string $key, string $method, string $path, ?array $body = null): array
 {
-    $c = curl_init('https://api.brevo.com/v3' . $path);
+    $c = curl_init((getenv('MAILBOT_BREVO_API_TEST') ?: 'https://api.brevo.com/v3') . $path); // env override is for local testing only
     $opts = [CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 30, CURLOPT_CUSTOMREQUEST => $method,
         CURLOPT_HTTPHEADER => ['api-key: ' . $key, 'accept: application/json', 'content-type: application/json']];
     if ($body !== null) $opts[CURLOPT_POSTFIELDS] = json_encode($body);

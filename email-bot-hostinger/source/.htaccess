@@ -1,0 +1,4 @@
+# Keep the billing app's rewrite rules (in the folder above) away from the email bot
+DirectoryIndex index.php
+Options -Indexes
+RewriteEngine On

@@ -68,10 +68,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $body = html_to_text($html);
             if ($subject === '' || $body === '') { flash('error', 'Write both the subject and the message', ['subject' => $subject, 'body_html' => $html]); back($self . '#template'); }
             save_settings(['subject' => $subject, 'body' => $body, 'body_html' => $html, 'add_unsub' => isset($_POST['add_unsub']) ? '1' : '0']);
+            $pErr = update_poster(settings(), isset($_POST['remove_poster']), (string)($_POST['poster_link'] ?? ''));
             [$added, $errs] = update_attachments(settings(), array_map('strval', (array)($_POST['remove_files'] ?? [])));
+            if ($pErr) $errs[] = $pErr;
             $cnt = count(attachments(settings()));
             $msgT = 'Template saved' . ($added ? ' with ' . implode(', ', $added) : '') . '. Every automatic email will use it' . ($cnt ? " with $cnt attachment" . ($cnt > 1 ? 's' : '') : '') . '.';
-            flash($errs ? 'error' : 'ok', $msgT . ($errs ? ' Not attached: ' . implode('. ', $errs) : '')); back($self . '#template');
+            flash($errs ? 'error' : 'ok', $msgT . ($errs ? ' Problem: ' . implode('. ', $errs) : '')); back($self . '#template');
         case 'test':
             $s = settings();
             if ($nr = not_ready($s)) { flash('error', $nr); back($self . '#template'); }
@@ -246,6 +248,16 @@ code.cmd{display:block;background:#0f172a;color:#e2e8f0;padding:10px;border-radi
       <h2>2. Email template</h2><p class="sub">Write it once. Change it any time.</p>
       <form method="post" id="tplform" enctype="multipart/form-data"><?= $csrf ?><input type="hidden" name="action" value="template">
         <label>Subject</label><input type="text" name="subject" required value="<?= $v('subject', $s['subject']) ?>" placeholder="e.g. Quick question, {first_name}">
+        <?php $pu = poster_url($s); ?>
+        <label>🖼️ Poster / banner (shown at the top of every email)</label>
+        <div class="atts">
+          <?php if ($pu): ?><img src="<?= h($pu) ?>" alt="" style="display:block;max-width:100%;max-height:220px;border-radius:6px;margin:4px 0">
+            <label class="hint" style="margin:4px 0;font-weight:400;color:#dc2626"><input type="checkbox" name="remove_poster"> remove poster</label>
+          <?php else: ?><div class="hint">No poster yet.</div><?php endif; ?>
+          <label style="font-weight:400;margin-top:6px"><?= $pu ? 'Change' : 'Add' ?> poster: <input type="file" name="poster" accept=".jpg,.jpeg,.png,.gif"></label>
+          <label style="font-weight:400">When someone clicks the poster, open (optional): <input type="text" name="poster_link" value="<?= h($s['poster_link']) ?>" placeholder="https://catsols.com"></label>
+          <div class="hint">JPG or PNG, under 2 MB. Best width: 1200 pixels (like 1200 × 628).</div>
+        </div>
         <label>Message</label>
         <?php $edHtml = $fVals['body_html'] ?? ($s['body_html'] !== '' ? $s['body_html'] : nl2br(h($s['body']))); ?>
         <div class="tb">

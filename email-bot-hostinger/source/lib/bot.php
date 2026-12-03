@@ -21,7 +21,7 @@ const ZOHO_HOSTS = [
     'smtppro.zoho.com.au', 'smtp.zoho.com.au',
 ];
 const BREVO_HOST = 'smtp-relay.brevo.com';
-const BOT_VERSION = '2026-12-03.6';
+const BOT_VERSION = '2026-12-03.7';
 const BREVO_API = 'api.brevo.com'; // smtp_host value when sending with a Brevo API key (HTTPS, never blocked by hosting)
 // "Update bot" button downloads the latest files from here.
 const UPDATE_BASE = 'https://raw.githubusercontent.com/catalystsolutions6-cmd/Catalyst/claude/project-thread-2xumzf/email-bot-hostinger/source/';
@@ -66,6 +66,7 @@ const DEFAULTS = [
     'subject' => '', 'body' => '', 'add_unsub' => '1',
     'body_html' => '', // formatted message from the editor; body keeps a plain-text copy
     'start_hour' => '10', 'end_hour' => '21', 'gap' => '5',
+    'poster' => '', 'poster_link' => '', // banner image shown at the top of every email (file in media/)
     'attachments' => '[]', // JSON list of {file, name, size}; files live in data/attachments
     'paused' => '0', 'last_send_at' => '0', 'last_tick_at' => '0', 'last_tick_msg' => '',
 ];
@@ -162,6 +163,50 @@ function update_attachments(array $s, array $remove = []): array
     }
     save_settings(['attachments' => json_encode(array_map(fn($a) => ['file' => $a['file'], 'name' => $a['name'], 'size' => $a['size']], $list))]);
     return [$added, $errs];
+}
+
+const POSTER_TYPES = ['jpg', 'jpeg', 'png', 'gif'];
+const POSTER_MAX = 2 * 1024 * 1024;
+
+/** Public folder for the poster image (email apps must be able to load it from the web). */
+function media_dir(): string
+{
+    $d = dirname(__DIR__) . '/media';
+    if (!is_dir($d)) { mkdir($d, 0755, true); @file_put_contents("$d/index.html", ''); }
+    return $d;
+}
+
+function poster_url(array $s): string
+{
+    if ($s['poster'] === '' || $s['base_url'] === '' || !is_file(media_dir() . '/' . basename($s['poster']))) return '';
+    return rtrim($s['base_url'], '/') . '/media/' . rawurlencode(basename($s['poster']));
+}
+
+/** Handle the poster part of the template form. Returns an error or null. */
+function update_poster(array $s, bool $remove, string $link): ?string
+{
+    $link = trim($link);
+    if ($link !== '' && !preg_match('#^https?://#i', $link)) $link = 'https://' . $link;
+    $new = ['poster_link' => $link];
+    $old = $s['poster'] !== '' ? media_dir() . '/' . basename($s['poster']) : '';
+    if ($remove) { if ($old) @unlink($old); $new['poster'] = ''; }
+    $f = $_FILES['poster'] ?? null;
+    $err = null;
+    if ($f && (string)$f['name'] !== '') {
+        $ext = strtolower(pathinfo((string)$f['name'], PATHINFO_EXTENSION));
+        if ((int)$f['error'] !== UPLOAD_ERR_OK) $err = 'Poster upload failed (file too big for the hosting?)';
+        elseif (!in_array($ext, POSTER_TYPES, true) || @getimagesize($f['tmp_name']) === false) $err = 'The poster must be a JPG, PNG or GIF picture';
+        elseif ((int)$f['size'] > POSTER_MAX) $err = 'The poster must be under ' . human_size(POSTER_MAX) . ' (smaller pictures load faster and avoid spam)';
+        else {
+            $file = 'poster-' . bin2hex(random_bytes(6)) . '.' . $ext;
+            if (move_uploaded_file($f['tmp_name'], media_dir() . '/' . $file)) {
+                if ($old && !$remove) @unlink($old);
+                $new['poster'] = $file;
+            } else $err = 'Could not save the poster';
+        }
+    }
+    save_settings($new);
+    return $err;
 }
 
 function human_size(int $b): string { return $b >= 1048576 ? round($b / 1048576, 1) . ' MB' : max(1, (int)round($b / 1024)) . ' KB'; }
@@ -335,7 +380,13 @@ function send_template(array $s, string $email, ?string $name): void
     $unsub = $s['add_unsub'] === '1' && $s['base_url'] !== '';
     $link = $unsub ? unsub_link($s, $email) : '';
     $brevo = $s['provider'] === 'brevo';
-    $html = '<div style="font-family:Arial,sans-serif;font-size:14px;line-height:1.6;color:#111">' . $bodyHtml . '</div>'
+    $pu = poster_url($s);
+    $poster = '';
+    if ($pu !== '') {
+        $img = '<img src="' . h($pu) . '" width="600" alt="' . h($s['from_name']) . '" style="display:block;width:100%;max-width:600px;height:auto;border:0;margin:0 0 18px">';
+        $poster = $s['poster_link'] !== '' ? '<a href="' . h($s['poster_link']) . '">' . $img . '</a>' : $img;
+    }
+    $html = '<div style="max-width:600px;font-family:Arial,sans-serif;font-size:14px;line-height:1.6;color:#111">' . $poster . $bodyHtml . '</div>'
         . ($unsub ? '<p style="margin-top:28px;font-family:Arial,sans-serif;font-size:12px;color:#888">Don\'t want these emails? <a href="' . h($link) . '" style="color:#888">Unsubscribe</a></p>' : '');
     $plain = $text . ($unsub ? "\n\n--\nDon't want these emails? Unsubscribe: $link" : '');
     if ($brevo && is_brevo_api_key($s['smtp_pass'])) {

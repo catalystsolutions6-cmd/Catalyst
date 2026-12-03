@@ -21,7 +21,7 @@ const ZOHO_HOSTS = [
     'smtppro.zoho.com.au', 'smtp.zoho.com.au',
 ];
 const BREVO_HOST = 'smtp-relay.brevo.com';
-const BOT_VERSION = '2026-12-03.4';
+const BOT_VERSION = '2026-12-03.5';
 const BREVO_API = 'api.brevo.com'; // smtp_host value when sending with a Brevo API key (HTTPS, never blocked by hosting)
 // "Update bot" button downloads the latest files from here.
 const UPDATE_BASE = 'https://raw.githubusercontent.com/catalystsolutions6-cmd/Catalyst/claude/project-thread-2xumzf/email-bot-hostinger/source/';
@@ -64,6 +64,7 @@ const DEFAULTS = [
     'from_email' => '', 'from_name' => '', 'smtp_host' => '', 'smtp_pass' => '',
     'provider' => 'zoho', 'smtp_user' => '', // provider: zoho (paid Zoho plan) | brevo (free, 300 emails/day)
     'subject' => '', 'body' => '', 'add_unsub' => '1',
+    'body_html' => '', // formatted message from the editor; body keeps a plain-text copy
     'start_hour' => '10', 'end_hour' => '21', 'gap' => '5',
     'attachments' => '[]', // JSON list of {file, name, size}; files live in data/attachments
     'paused' => '0', 'last_send_at' => '0', 'last_tick_at' => '0', 'last_tick_msg' => '',
@@ -254,15 +255,59 @@ function fill(string $t, string $email, ?string $name): string
     return preg_replace('/\{\s*email\s*\}/i', $email, $t);
 }
 
+/** Keep only simple, email-safe formatting from the editor: bold, italic, underline, links, lists, line breaks, colour. */
+function sanitize_html(string $html): string
+{
+    $html = preg_replace('#<(script|style|head|title|iframe|object)[^>]*>.*?</\1>#is', '', $html);
+    $html = strip_tags($html, '<b><strong><i><em><u><a><br><p><div><ul><ol><li><span><font><h2><h3>');
+    return preg_replace_callback('#<(/?)([a-z0-9]+)([^>]*)>#i', function ($m) {
+        $tag = strtolower($m[2]);
+        if ($m[1] === '/') return $tag === 'font' ? '</span>' : "</$tag>";
+        $attrs = '';
+        if ($tag === 'a' && preg_match('#href\s*=\s*["\']?((?:https?:|mailto:)[^"\'\s>]+)#i', $m[3], $h))
+            $attrs = ' href="' . htmlspecialchars(html_entity_decode($h[1]), ENT_QUOTES) . '" style="color:#1559b3"';
+        $color = '';
+        if (preg_match('#color\s*[:=]\s*["\']?\s*(\#[0-9a-f]{3,6}|rgb\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*\))#i', $m[3], $c)) $color = $c[1];
+        if ($tag === 'font') return $color ? '<span style="color:' . $color . '">' : '<span>';
+        if ($tag === 'span') return $color ? '<span style="color:' . $color . '">' : '<span>';
+        if ($tag === 'u') return '<u>';
+        return "<$tag$attrs>";
+    }, $html) ?? '';
+}
+
+/** Plain-text copy of the formatted message (for email apps that don't show formatting). */
+function html_to_text(string $html): string
+{
+    $t = preg_replace('#<a [^>]*href="([^"]+)"[^>]*>(.*?)</a>#is', '$2 ($1)', $html);
+    $t = preg_replace('#<li[^>]*>#i', "\n• ", $t);
+    $t = preg_replace('#<br\s*/?>|</(p|div|li|h2|h3|ul|ol)>|<(p|div|h2|h3)(\s[^>]*)?>#i', "\n", $t);
+    $t = html_entity_decode(strip_tags($t), ENT_QUOTES, 'UTF-8');
+    $t = preg_replace("/[ \t]+\n/", "\n", str_replace("\xc2\xa0", ' ', $t));
+    $t = preg_replace("/\n+• /", "\n• ", $t);
+    return trim(preg_replace("/\n{3,}/", "\n\n", $t));
+}
+
+/** Like fill(), but the names put into HTML are escaped. */
+function fill_html(string $t, string $email, ?string $name): string
+{
+    $name = trim((string)$name);
+    $first = $name !== '' ? preg_split('/\s+/', $name)[0] : '';
+    $t = preg_replace('/\{\s*first_?name\s*\}/i', h($first !== '' ? $first : 'there'), $t);
+    $t = preg_replace('/\{\s*name\s*\}/i', h($name !== '' ? $name : 'there'), $t);
+    return preg_replace('/\{\s*email\s*\}/i', h($email), $t);
+}
+
 /** Send the template to one person. Throws on failure. */
 function send_template(array $s, string $email, ?string $name): void
 {
     $subject = fill($s['subject'], $email, $name);
-    $text = fill($s['body'], $email, $name);
+    $rich = trim($s['body_html']) !== '';
+    $bodyHtml = $rich ? fill_html($s['body_html'], $email, $name) : nl2br(h(fill($s['body'], $email, $name)));
+    $text = $rich ? html_to_text($bodyHtml) : fill($s['body'], $email, $name);
     $unsub = $s['add_unsub'] === '1' && $s['base_url'] !== '';
     $link = $unsub ? unsub_link($s, $email) : '';
     $brevo = $s['provider'] === 'brevo';
-    $html = '<div style="font-family:Arial,sans-serif;font-size:14px;line-height:1.6;color:#111">' . nl2br(h($text)) . '</div>'
+    $html = '<div style="font-family:Arial,sans-serif;font-size:14px;line-height:1.6;color:#111">' . $bodyHtml . '</div>'
         . ($unsub ? '<p style="margin-top:28px;font-family:Arial,sans-serif;font-size:12px;color:#888">Don\'t want these emails? <a href="' . h($link) . '" style="color:#888">Unsubscribe</a></p>' : '');
     $plain = $text . ($unsub ? "\n\n--\nDon't want these emails? Unsubscribe: $link" : '');
     if ($brevo && is_brevo_api_key($s['smtp_pass'])) {

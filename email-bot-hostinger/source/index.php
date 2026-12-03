@@ -63,9 +63,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             save_settings(['provider' => 'zoho', 'from_email' => $email, 'from_name' => $p('from_name'), 'smtp_user' => '', 'smtp_pass' => $pass, 'smtp_host' => $host]);
             flash('ok', "Connected to Zoho ($host)."); back($self . '#zoho');
         case 'template':
-            $subject = $p('subject'); $body = str_replace("\r\n", "\n", $p('body'));
-            if ($subject === '' || $body === '') { flash('error', 'Write both the subject and the message', ['subject' => $subject, 'body' => $body]); back($self . '#template'); }
-            save_settings(['subject' => $subject, 'body' => $body, 'add_unsub' => isset($_POST['add_unsub']) ? '1' : '0']);
+            $subject = $p('subject');
+            $html = sanitize_html((string)($_POST['body_html'] ?? ''));
+            $body = html_to_text($html);
+            if ($subject === '' || $body === '') { flash('error', 'Write both the subject and the message', ['subject' => $subject, 'body_html' => $html]); back($self . '#template'); }
+            save_settings(['subject' => $subject, 'body' => $body, 'body_html' => $html, 'add_unsub' => isset($_POST['add_unsub']) ? '1' : '0']);
             flash('ok', 'Template saved. It will be used for every email from now on.'); back($self . '#template');
         case 'test':
             $s = settings();
@@ -174,6 +176,11 @@ button,.btn{display:inline-block;border:0;border-radius:8px;padding:10px 16px;fo
 .hint{color:#64748b;font-size:12px;margin-top:4px}table{width:100%;border-collapse:collapse}td{padding:10px;border-top:1px solid #f1f5f9;vertical-align:top}
 .badge{border-radius:99px;padding:2px 10px;font-size:12px;font-weight:700}.queued{background:#fef3c7;color:#92400e}.sending{background:#e0f2fe;color:#075985}.sent{background:#dcfce7;color:#166534}.failed{background:#fee2e2;color:#b91c1c}.skipped{background:#e2e8f0;color:#334155}
 .dayhead{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:6px}.row{display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end}
+.tb{display:flex;flex-wrap:wrap;gap:4px;border:1px solid #cbd5e1;border-bottom:0;border-radius:8px 8px 0 0;padding:6px;background:#f8fafc}
+.tb button,.tbc{margin:0;padding:5px 10px;background:#fff;color:#0f172a;border:1px solid #cbd5e1;border-radius:6px;font-weight:400;cursor:pointer;display:inline-flex;align-items:center;gap:4px;font-size:13px}
+.tbc input{width:22px;height:18px;border:0;padding:0;background:none}
+.editor{min-height:200px;border:1px solid #cbd5e1;border-radius:0 0 8px 8px;padding:10px;background:#fff;line-height:1.6;outline:none;overflow-wrap:anywhere}
+.editor:focus{border-color:#1559b3}.editor:empty:before{content:attr(data-ph);color:#94a3b8}.editor a{color:#1559b3}
 code.cmd{display:block;background:#0f172a;color:#e2e8f0;padding:10px;border-radius:8px;word-break:break-all;margin-top:6px}
 .login{max-width:380px;margin:12vh auto}
 </style></head><body>
@@ -249,9 +256,22 @@ code.cmd{display:block;background:#0f172a;color:#e2e8f0;padding:10px;border-radi
     </div>
     <div class="card" id="template">
       <h2>2. Email template</h2><p class="sub">Write it once. Change it any time.</p>
-      <form method="post"><?= $csrf ?><input type="hidden" name="action" value="template">
+      <form method="post" id="tplform"><?= $csrf ?><input type="hidden" name="action" value="template">
         <label>Subject</label><input type="text" name="subject" required value="<?= $v('subject', $s['subject']) ?>" placeholder="e.g. Quick question, {first_name}">
-        <label>Message</label><textarea name="body" required rows="10" placeholder="Hi {first_name},&#10;&#10;...&#10;&#10;Regards,&#10;Your name"><?= $v('body', $s['body']) ?></textarea>
+        <label>Message</label>
+        <?php $edHtml = $fVals['body_html'] ?? ($s['body_html'] !== '' ? $s['body_html'] : nl2br(h($s['body']))); ?>
+        <div class="tb">
+          <button type="button" data-c="bold" title="Bold"><b>B</b></button>
+          <button type="button" data-c="italic" title="Italic"><i>I</i></button>
+          <button type="button" data-c="underline" title="Underline"><u>U</u></button>
+          <button type="button" data-c="insertUnorderedList" title="Bullet list">• List</button>
+          <button type="button" data-c="link" title="Add a link">🔗 Link</button>
+          <label class="tbc" title="Text colour">A<input type="color" id="tbcolor" value="#d00000"></label>
+          <button type="button" data-c="removeFormat" title="Remove formatting">✕ Clear</button>
+        </div>
+        <div id="editor" class="editor" contenteditable="true" data-ph="Hi {first_name}, ..."><?= $edHtml /* already sanitized when saved */ ?></div>
+        <input type="hidden" name="body_html" id="body_html">
+        <div class="hint">Select words, then press <b>B</b> (bold), <i>I</i> (italic) or <u>U</u> (underline). Shortcuts: Ctrl+B, Ctrl+I, Ctrl+U.</div>
         <div class="hint">Optional: {name}, {first_name} and {email} are replaced for each person (if no name was given, it says "there").</div>
         <label style="font-weight:400"><input type="checkbox" name="add_unsub" <?= $s['add_unsub'] === '1' ? 'checked' : '' ?>> Add an "Unsubscribe" link at the bottom (recommended, keeps you out of spam)</label>
         <button>Save template</button>
@@ -332,4 +352,24 @@ code.cmd{display:block;background:#0f172a;color:#e2e8f0;padding:10px;border-radi
   </div>
 </main>
 <?php endif; ?>
+<script>
+(function(){
+  var ed=document.getElementById('editor'); if(!ed) return;
+  document.querySelectorAll('.tb button').forEach(function(b){
+    b.addEventListener('mousedown',function(e){e.preventDefault();});
+    b.addEventListener('click',function(){
+      var c=b.getAttribute('data-c');
+      if(c==='link'){var u=prompt('Link address (https://...)','https://');if(!u||u==='https://')return;if(!/^(https?:|mailto:)/i.test(u))u='https://'+u;document.execCommand('createLink',false,u);}
+      else document.execCommand(c,false,null);
+      ed.focus();
+    });
+  });
+  var col=document.getElementById('tbcolor');
+  var saved=null;
+  ed.addEventListener('keyup',keep);ed.addEventListener('mouseup',keep);
+  function keep(){var s=window.getSelection();if(s.rangeCount)saved=s.getRangeAt(0);}
+  col.addEventListener('input',function(){if(saved){var s=window.getSelection();s.removeAllRanges();s.addRange(saved);}document.execCommand('foreColor',false,col.value);});
+  document.getElementById('tplform').addEventListener('submit',function(){document.getElementById('body_html').value=ed.innerHTML;});
+})();
+</script>
 </body></html>

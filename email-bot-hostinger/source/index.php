@@ -1,0 +1,267 @@
+<?php
+declare(strict_types=1);
+require __DIR__ . '/lib/bot.php';
+
+ini_set('session.cookie_httponly', '1');
+session_name('emailbot');
+session_start();
+
+$s = settings();
+$self = strtok($_SERVER['REQUEST_URI'] ?? 'index.php', '?');
+$https = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') || (($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '') === 'https');
+$base = ($https ? 'https' : 'http') . '://' . ($_SERVER['HTTP_HOST'] ?? 'localhost') . rtrim(dirname($_SERVER['SCRIPT_NAME'] ?? '/'), '/\\');
+if ($s['base_url'] !== $base) { save_settings(['base_url' => $base]); $s['base_url'] = $base; }
+if (empty($_SESSION['csrf'])) $_SESSION['csrf'] = bin2hex(random_bytes(16));
+
+function flash(string $type, string $msg, array $values = []): void { $_SESSION['flash'] = [$type, $msg, $values]; }
+function back(string $to): void { header('Location: ' . $to); exit; }
+
+$loggedIn = !empty($_SESSION['admin']) && $s['admin_hash'] !== '';
+
+// ---------- actions ----------
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    if (!hash_equals($_SESSION['csrf'], (string)($_POST['csrf'] ?? ''))) back($self);
+    $a = (string)($_POST['action'] ?? '');
+    $p = fn(string $k) => trim((string)($_POST[$k] ?? ''));
+
+    if ($a === 'setup' && $s['admin_hash'] === '') {
+        if (strlen($p('password')) < 6) { flash('error', 'Choose a password of at least 6 characters'); back($self); }
+        save_settings(['admin_hash' => password_hash($p('password'), PASSWORD_DEFAULT)]);
+        session_regenerate_id(true); $_SESSION['admin'] = 1; back($self);
+    }
+    if ($a === 'login') {
+        usleep(300000);
+        if ($s['admin_hash'] !== '' && password_verify($p('password'), $s['admin_hash'])) { session_regenerate_id(true); $_SESSION['admin'] = 1; }
+        else flash('error', 'Wrong password');
+        back($self);
+    }
+    if (!$loggedIn) back($self);
+
+    switch ($a) {
+        case 'logout':
+            $_SESSION = []; session_destroy(); back($self);
+        case 'connect':
+            $email = strtolower($p('from_email'));
+            $typed = preg_replace('/\s+/', '', (string)($_POST['smtp_pass'] ?? ''));
+            $pass = $typed !== '' ? $typed : ($email === $s['from_email'] ? $s['smtp_pass'] : '');
+            $vals = ['from_email' => $email, 'from_name' => $p('from_name')];
+            if (!filter_var($email, FILTER_VALIDATE_EMAIL)) { flash('error', 'Enter your Zoho email address', $vals); back($self . '#zoho'); }
+            if ($pass === '') { flash('error', 'Paste the Zoho app password', $vals); back($self . '#zoho'); }
+            [$host, $err] = find_working_host($email, $pass);
+            if (!$host) { flash('error', $err, $vals); back($self . '#zoho'); }
+            save_settings(['from_email' => $email, 'from_name' => $p('from_name'), 'smtp_pass' => $pass, 'smtp_host' => $host]);
+            flash('ok', "Connected to Zoho ($host)."); back($self . '#zoho');
+        case 'template':
+            $subject = $p('subject'); $body = str_replace("\r\n", "\n", $p('body'));
+            if ($subject === '' || $body === '') { flash('error', 'Write both the subject and the message', ['subject' => $subject, 'body' => $body]); back($self . '#template'); }
+            save_settings(['subject' => $subject, 'body' => $body, 'add_unsub' => isset($_POST['add_unsub']) ? '1' : '0']);
+            flash('ok', 'Template saved. It will be used for every email from now on.'); back($self . '#template');
+        case 'test':
+            $s = settings();
+            if ($nr = not_ready($s)) { flash('error', $nr); back($self . '#template'); }
+            $to = strtolower($p('to')) ?: $s['from_email'];
+            try { send_template($s, $to, 'Test Name'); flash('ok', "Test email sent to $to. Check that inbox (and Spam)."); }
+            catch (Throwable $e) { flash('error', friendly_error($e->getMessage())); }
+            back($self . '#template');
+        case 'add':
+            $day = $p('day');
+            [$ok, $bad] = parse_list((string)($_POST['list'] ?? ''));
+            $vals = ['list' => (string)($_POST['list'] ?? ''), 'day' => $day];
+            if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $day)) { flash('error', 'Pick the send date', $vals); back($self . '#add'); }
+            if (!$ok) { flash('error', 'No email addresses found. Paste one per line.', $vals); back($self . '#add'); }
+            $pdo = db();
+            $isUnsub = $pdo->prepare('SELECT 1 FROM unsubscribes WHERE email = ?');
+            $isDup = $pdo->prepare('SELECT 1 FROM recipients WHERE day = ? AND email = ? AND status IN ("queued","sending","sent")');
+            $pos = $pdo->prepare('SELECT COALESCE(MAX(position), 0) FROM recipients WHERE day = ?');
+            $pos->execute([$day]); $n = (int)$pos->fetchColumn();
+            $ins = $pdo->prepare('INSERT INTO recipients(email, name, day, position, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?)');
+            $added = 0; $unsub = 0; $dup = 0;
+            $pdo->beginTransaction();
+            foreach ($ok as $r) {
+                $isUnsub->execute([$r['email']]); if ($isUnsub->fetchColumn()) { $unsub++; continue; }
+                $isDup->execute([$day, $r['email']]); if ($isDup->fetchColumn()) { $dup++; continue; }
+                $ins->execute([$r['email'], $r['name'], $day, ++$n, time(), time()]); $added++;
+            }
+            $pdo->commit();
+            $notes = array_filter([
+                $unsub ? "$unsub skipped (unsubscribed)" : '',
+                $dup ? "$dup already in that day's list" : '',
+                $bad ? count($bad) . ' line(s) had no email: ' . implode(' | ', array_slice($bad, 0, 3)) : '',
+            ]);
+            flash('ok', "Added $added people for $day." . ($notes ? ' ' . implode('. ', $notes) . '.' : '')); back($self . '#add');
+        case 'remove':
+            db()->prepare('DELETE FROM recipients WHERE id = ? AND status IN ("queued","failed","skipped")')->execute([(int)$_POST['id']]); back($self . '#lists');
+        case 'clear':
+            db()->prepare('DELETE FROM recipients WHERE day = ? AND status = "queued"')->execute([$p('day')]); back($self . '#lists');
+        case 'retry':
+            db()->prepare('UPDATE recipients SET status = "queued", error = NULL WHERE day = ? AND status = "failed"')->execute([$p('day')]); back($self . '#lists');
+        case 'pause':
+            save_settings(['paused' => $p('paused') === '1' ? '1' : '0']); back($self);
+        case 'password':
+            if (strlen($p('new_password')) < 6) { flash('error', 'Choose a password of at least 6 characters'); back($self . '#settings'); }
+            save_settings(['admin_hash' => password_hash($p('new_password'), PASSWORD_DEFAULT)]);
+            flash('ok', 'Admin password changed.'); back($self . '#settings');
+    }
+    back($self);
+}
+
+[$fType, $fMsg, $fVals] = $_SESSION['flash'] ?? [null, null, []];
+unset($_SESSION['flash']);
+$v = fn(string $k, string $def = '') => h($fVals[$k] ?? $def);
+$csrf = '<input type="hidden" name="csrf" value="' . h($_SESSION['csrf']) . '">';
+$note = $fMsg ? '<div class="note ' . ($fType === 'ok' ? 'ok' : 'err') . '">' . ($fType === 'ok' ? '✓ ' : '') . h($fMsg) . '</div>' : '';
+?><!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex"><title>Email bot</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:-apple-system,Segoe UI,Roboto,Arial,sans-serif;background:#f4f6fa;color:#0f172a;font-size:14px}
+header{background:#0b2a57;color:#fff;padding:14px 20px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+header b{font-size:18px}main{max-width:1150px;margin:0 auto;padding:20px 16px 60px}
+.card{background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:20px;margin-bottom:20px}
+.grid{display:grid;gap:20px;grid-template-columns:1fr 1fr}.grid .card{margin:0}@media(max-width:860px){.grid{grid-template-columns:1fr}}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:20px}.stat{background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:14px}
+.stat small{color:#64748b;text-transform:uppercase;font-size:11px}.stat div{font-size:22px;font-weight:700;margin-top:4px}@media(max-width:600px){.stats{grid-template-columns:1fr}}
+h2{margin:0 0 4px;font-size:18px}.sub{color:#64748b;margin:0 0 14px}
+label{display:block;font-weight:600;margin:10px 0 4px}input[type=text],input[type=email],input[type=password],input[type=date],textarea{width:100%;border:1px solid #cbd5e1;border-radius:8px;padding:10px;font:inherit;background:#fff}
+textarea{min-height:150px}.mono{font-family:ui-monospace,Consolas,monospace}
+button,.btn{display:inline-block;border:0;border-radius:8px;padding:10px 16px;font:inherit;font-weight:600;cursor:pointer;background:#1559b3;color:#fff;margin-top:12px}
+.btn-o{background:#f39a1e}.btn-g{background:#fff;color:#0f172a;border:1px solid #cbd5e1}.btn-s{padding:6px 10px;margin:0}.link{background:none;color:#dc2626;padding:0;margin:0;font-weight:400;font-size:12px}
+.note{border-radius:8px;padding:12px;margin:12px 0}.ok{background:#f0fdf4;color:#166534;border:1px solid #bbf7d0}.err{background:#fef2f2;color:#b91c1c;border:1px solid #fecaca}.warn{background:#fffbeb;color:#92400e;border:1px solid #fde68a}
+.hint{color:#64748b;font-size:12px;margin-top:4px}table{width:100%;border-collapse:collapse}td{padding:10px;border-top:1px solid #f1f5f9;vertical-align:top}
+.badge{border-radius:99px;padding:2px 10px;font-size:12px;font-weight:700}.queued{background:#fef3c7;color:#92400e}.sending{background:#e0f2fe;color:#075985}.sent{background:#dcfce7;color:#166534}.failed{background:#fee2e2;color:#b91c1c}.skipped{background:#e2e8f0;color:#334155}
+.dayhead{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:6px}.row{display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end}
+code.cmd{display:block;background:#0f172a;color:#e2e8f0;padding:10px;border-radius:8px;word-break:break-all;margin-top:6px}
+.login{max-width:380px;margin:12vh auto}
+</style></head><body>
+<?php if (!$loggedIn): ?>
+<div class="card login">
+  <?php if ($s['admin_hash'] === ''): ?>
+    <h2>Set up the Email bot</h2><p class="sub">Choose a password for this page. You'll use it every time you open the bot.</p>
+    <form method="post"><?= $csrf ?><input type="hidden" name="action" value="setup">
+      <label>New password</label><input type="password" name="password" required minlength="6" autofocus>
+      <button>Save password</button></form>
+  <?php else: ?>
+    <h2>Email bot</h2><p class="sub">Enter your Email bot password.</p>
+    <form method="post"><?= $csrf ?><input type="hidden" name="action" value="login">
+      <label>Password</label><input type="password" name="password" required autofocus>
+      <button>Log in</button></form>
+  <?php endif; ?>
+  <?= $note ?>
+</div>
+<?php else:
+    $now = time(); $today = today_pk($now); $hour = (int)now_pk($now)->format('G');
+    $start = (int)$s['start_hour']; $end = (int)$s['end_hour']; $gap = (int)$s['gap'];
+    $weekAgo = (new DateTimeImmutable($today))->modify('-7 days')->format('Y-m-d');
+    $q = db()->prepare('SELECT * FROM recipients WHERE day >= ? OR status = "queued" ORDER BY day DESC, position LIMIT 1000');
+    $q->execute([$weekAgo]); $rows = $q->fetchAll();
+    $waitingNow = count(array_filter($rows, fn($r) => $r['status'] === 'queued' && $r['day'] <= $today));
+    $sentToday = count(array_filter($rows, fn($r) => $r['status'] === 'sent' && $r['sent_at'] && today_pk((int)$r['sent_at']) === $today));
+    $nr = not_ready($s); $paused = $s['paused'] === '1';
+    $cronOk = (int)$s['last_tick_at'] > $now - 180;
+    $defaultDay = $hour < $start ? $today : day_after($today);
+    if ($paused) $status = 'Paused: nothing will be sent until you resume.';
+    elseif ($nr) $status = "Not ready: $nr.";
+    elseif ($waitingNow === 0) $status = "Ready. Add emails and they go out from $start:00 AM on their date, one every $gap minutes.";
+    elseif ($hour < $start) $status = "$waitingNow waiting. Sending starts today at $start:00 AM (Pakistan time).";
+    elseif ($hour >= $end) $status = "$waitingNow waiting. Sending hours are over; they go out tomorrow from $start:00 AM.";
+    else {
+        $next = max($now, (int)$s['last_send_at'] + $gap * 60);
+        $status = "Sending now: $waitingNow waiting, next email around " . time_pk($next) . '. All done around ' . time_pk($next + ($waitingNow - 1) * $gap * 60) . '.';
+    }
+    $days = array_values(array_unique(array_column($rows, 'day')));
+    $cronCmd = '/usr/bin/php ' . __DIR__ . '/tick.php';
+?>
+<header><b>✉️ Email bot</b>
+  <div class="row">
+    <form method="post"><?= $csrf ?><input type="hidden" name="action" value="pause"><input type="hidden" name="paused" value="<?= $paused ? '0' : '1' ?>"><button class="btn-s <?= $paused ? 'btn-o' : 'btn-g' ?>"><?= $paused ? '▶ Resume bot' : '⏸ Pause bot' ?></button></form>
+    <form method="post"><?= $csrf ?><input type="hidden" name="action" value="logout"><button class="btn-s btn-g">Log out</button></form>
+  </div>
+</header>
+<main>
+  <?= $note ?>
+  <div class="note <?= $paused || $nr ? 'warn' : 'ok' ?>"><b><?= h($status) ?></b>
+    <div class="hint">Every day at <?= $start ?>:00 AM Pakistan time the bot sends your template to that day's list, one person every <?= $gap ?> minutes, from your Zoho Mail. Sent emails appear in your Zoho "Sent" folder and replies come to your Zoho inbox.</div></div>
+  <?php if (!$cronOk): ?>
+  <div class="note warn"><b>The timer (cron job) is not running yet<?= (int)$s['last_tick_at'] ? ': last run ' . h(time_pk((int)$s['last_tick_at'])) : '' ?>.</b>
+    In Hostinger hPanel go to <b>Advanced → Cron Jobs</b>, choose <b>Custom</b>, paste the command below, set it to run <b>every minute</b> (all five boxes <code>*</code>) and save.
+    <code class="cmd"><?= h($cronCmd) ?></code></div>
+  <?php endif; ?>
+
+  <div class="stats">
+    <div class="stat"><small>Sent today</small><div><?= $sentToday ?></div></div>
+    <div class="stat"><small>Waiting (today)</small><div><?= $waitingNow ?></div></div>
+    <div class="stat"><small>Zoho</small><div><?= $s['smtp_host'] ? 'Connected' : 'Not connected' ?></div><span class="hint"><?= h($s['from_email']) ?></span></div>
+  </div>
+
+  <div class="grid">
+    <div class="card" id="add">
+      <h2>1. Add today's emails</h2><p class="sub">Paste the list each day. Each address gets the template once.</p>
+      <form method="post"><?= $csrf ?><input type="hidden" name="action" value="add">
+        <label>Emails, one per line</label>
+        <textarea name="list" class="mono" required placeholder="ahmed@company.com&#10;Sara Khan, sara@shop.pk&#10;Bilal <bilal@gmail.com>"><?= $v('list') ?></textarea>
+        <div class="hint">Paste straight from Excel or WhatsApp. A name next to the email is optional.</div>
+        <div class="row"><div><label>Send on</label><input type="date" name="day" required min="<?= h($today) ?>" value="<?= $v('day', $defaultDay) ?>"></div><button class="btn-o">Add to list</button></div>
+      </form>
+    </div>
+    <div class="card" id="template">
+      <h2>2. Email template</h2><p class="sub">Write it once. Change it any time.</p>
+      <form method="post"><?= $csrf ?><input type="hidden" name="action" value="template">
+        <label>Subject</label><input type="text" name="subject" required value="<?= $v('subject', $s['subject']) ?>" placeholder="e.g. Quick question, {first_name}">
+        <label>Message</label><textarea name="body" required rows="10" placeholder="Hi {first_name},&#10;&#10;...&#10;&#10;Regards,&#10;Your name"><?= $v('body', $s['body']) ?></textarea>
+        <div class="hint">Optional: {name}, {first_name} and {email} are replaced for each person (if no name was given, it says "there").</div>
+        <label style="font-weight:400"><input type="checkbox" name="add_unsub" <?= $s['add_unsub'] === '1' ? 'checked' : '' ?>> Add an "Unsubscribe" link at the bottom (recommended, keeps you out of spam)</label>
+        <button>Save template</button>
+      </form>
+      <hr style="border:0;border-top:1px solid #e2e8f0;margin:18px 0 6px">
+      <form method="post" class="row"><?= $csrf ?><input type="hidden" name="action" value="test">
+        <div style="flex:1;min-width:200px"><label>Send a test to</label><input type="email" name="to" placeholder="<?= h($s['from_email'] ?: 'your email') ?>"></div>
+        <button class="btn-g">Send test email now</button></form>
+    </div>
+  </div>
+
+  <div class="card" id="zoho" style="margin-top:20px">
+    <h2>3. Zoho Mail connection</h2><p class="sub">Use an app password from Zoho (accounts.zoho.com → Security → App Passwords), not your normal password.</p>
+    <form method="post"><?= $csrf ?><input type="hidden" name="action" value="connect">
+      <div class="grid" style="gap:12px">
+        <div><label>Your Zoho email</label><input type="email" name="from_email" required value="<?= $v('from_email', $s['from_email']) ?>" placeholder="you@catsols.com"></div>
+        <div><label>Sender name</label><input type="text" name="from_name" value="<?= $v('from_name', $s['from_name']) ?>" placeholder="e.g. Catalyst Solutions"></div>
+      </div>
+      <label>Zoho app password <?= $s['smtp_host'] ? '(saved; leave empty to keep it)' : '' ?></label>
+      <input type="password" name="smtp_pass" class="mono" autocomplete="off" placeholder="<?= $s['smtp_host'] ? '••••••••••••' : 'paste the app password' ?>">
+      <button><?= $s['smtp_host'] ? 'Save & re-check' : 'Connect Zoho' ?></button>
+    </form>
+  </div>
+
+  <div id="lists">
+  <?php foreach ($days as $d):
+      $list = array_values(array_filter($rows, fn($r) => $r['day'] === $d));
+      $c = fn($st) => count(array_filter($list, fn($r) => $r['status'] === $st));
+      $label = $d === $today ? 'Today' : ($d === day_after($today) ? 'Tomorrow' : $d); ?>
+    <div class="card">
+      <div class="dayhead"><div><b><?= h($label) ?></b> <span class="hint"><?= count($list) ?> people · <?= $c('sent') ?> sent · <?= $c('queued') ?> waiting<?= $c('failed') ? ' · ' . $c('failed') . ' failed' : '' ?></span></div>
+        <div class="row">
+          <?php if ($c('failed')): ?><form method="post"><?= $csrf ?><input type="hidden" name="action" value="retry"><input type="hidden" name="day" value="<?= h($d) ?>"><button class="btn-s btn-g">Retry failed</button></form><?php endif; ?>
+          <?php if ($c('queued')): ?><form method="post" onsubmit="return confirm('Remove everyone still waiting for this day?')"><?= $csrf ?><input type="hidden" name="action" value="clear"><input type="hidden" name="day" value="<?= h($d) ?>"><button class="btn-s btn-g" style="color:#dc2626">Remove waiting</button></form><?php endif; ?>
+        </div></div>
+      <table>
+      <?php foreach ($list as $r): ?>
+        <tr><td><b><?= h($r['email']) ?></b><?= $r['name'] ? '<div class="hint">' . h($r['name']) . '</div>' : '' ?></td>
+          <td><span class="badge <?= h($r['status']) ?>"><?= $r['status'] === 'queued' ? 'waiting' : h($r['status']) ?></span></td>
+          <td class="hint"><?= $r['sent_at'] ? h(time_pk((int)$r['sent_at'])) : h($r['error']) ?></td>
+          <td style="text-align:right"><?php if (!in_array($r['status'], ['sent', 'sending'], true)): ?><form method="post"><?= $csrf ?><input type="hidden" name="action" value="remove"><input type="hidden" name="id" value="<?= (int)$r['id'] ?>"><button class="link">Remove</button></form><?php endif; ?></td></tr>
+      <?php endforeach; ?>
+      </table>
+    </div>
+  <?php endforeach; ?>
+  </div>
+
+  <div class="card" id="settings">
+    <h2>Settings</h2>
+    <p class="sub">Timer: <?= $cronOk ? '✓ running (last check ' . h(time_pk((int)$s['last_tick_at'])) . ': ' . h($s['last_tick_msg']) . ')' : 'not running yet, see the yellow box above' ?>.</p>
+    <form method="post" class="row"><?= $csrf ?><input type="hidden" name="action" value="password">
+      <div style="flex:1;min-width:200px"><label>Change this page's password</label><input type="password" name="new_password" minlength="6" required></div><button class="btn-g">Change password</button></form>
+    <p class="hint" style="margin-top:14px">Cron command (Hostinger → Advanced → Cron Jobs → Custom, every minute):</p><code class="cmd"><?= h($cronCmd) ?></code>
+  </div>
+</main>
+<?php endif; ?>
+</body></html>

@@ -1,0 +1,248 @@
+<?php
+/* Email bot core: sends one saved template to a daily list through Zoho Mail.
+   tick.php is run once a minute by a Hostinger cron job. Each run sends at most ONE email, and only when
+   - it is between the start hour (10 AM) and end hour (9 PM) Pakistan time,
+   - at least the gap (5 minutes) has passed since the last email,
+   - someone is waiting in the list for today (or an earlier day). */
+declare(strict_types=1);
+
+require_once __DIR__ . '/PHPMailer/Exception.php';
+require_once __DIR__ . '/PHPMailer/PHPMailer.php';
+require_once __DIR__ . '/PHPMailer/SMTP.php';
+
+use PHPMailer\PHPMailer\PHPMailer;
+
+const BOT_TZ = 'Asia/Karachi';
+const ZOHO_HOSTS = [
+    'smtppro.zoho.com', // business accounts (own domain)
+    'smtp.zoho.com',    // personal accounts
+    'smtppro.zoho.in', 'smtp.zoho.in',
+    'smtppro.zoho.eu', 'smtp.zoho.eu',
+    'smtppro.zoho.com.au', 'smtp.zoho.com.au',
+];
+const DEFAULTS = [
+    'admin_hash' => '', 'secret' => '', 'base_url' => '',
+    'from_email' => '', 'from_name' => '', 'smtp_host' => '', 'smtp_pass' => '',
+    'subject' => '', 'body' => '', 'add_unsub' => '1',
+    'start_hour' => '10', 'end_hour' => '21', 'gap' => '5',
+    'paused' => '0', 'last_send_at' => '0', 'last_tick_at' => '0', 'last_tick_msg' => '',
+];
+
+function db(): PDO
+{
+    static $pdo = null;
+    if ($pdo) return $pdo;
+    $dir = dirname(__DIR__) . '/data';
+    if (!is_dir($dir)) mkdir($dir, 0700, true);
+    // Random file name, so the database can't be downloaded even if the server ignored data/.htaccess.
+    $found = glob($dir . '/bot-*.sqlite');
+    $file = $found ? $found[0] : $dir . '/bot-' . bin2hex(random_bytes(12)) . '.sqlite';
+    $pdo = new PDO('sqlite:' . $file, null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC]);
+    $pdo->exec('PRAGMA busy_timeout = 10000');
+    $pdo->exec('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
+    $pdo->exec('CREATE TABLE IF NOT EXISTS recipients (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL, name TEXT, day TEXT NOT NULL,
+        position INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT "queued", error TEXT,
+        sent_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)');
+    $pdo->exec('CREATE INDEX IF NOT EXISTS rec_status_day ON recipients(status, day)');
+    $pdo->exec('CREATE TABLE IF NOT EXISTS unsubscribes (email TEXT PRIMARY KEY, created_at INTEGER NOT NULL)');
+    $ins = $pdo->prepare('INSERT OR IGNORE INTO settings(key, value) VALUES(?, ?)');
+    foreach (DEFAULTS as $k => $v) $ins->execute([$k, $v]);
+    $pdo->prepare('UPDATE settings SET value = ? WHERE key = "secret" AND value = ""')->execute([bin2hex(random_bytes(20))]);
+    return $pdo;
+}
+
+function settings(): array
+{
+    $out = DEFAULTS;
+    foreach (db()->query('SELECT key, value FROM settings') as $r) $out[$r['key']] = $r['value'];
+    return $out;
+}
+
+function save_settings(array $kv): void
+{
+    $st = db()->prepare('INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value');
+    foreach ($kv as $k => $v) $st->execute([$k, (string)$v]);
+}
+
+function now_pk(?int $ts = null): DateTimeImmutable
+{
+    return (new DateTimeImmutable('@' . ($ts ?? time())))->setTimezone(new DateTimeZone(BOT_TZ));
+}
+function today_pk(?int $ts = null): string { return now_pk($ts)->format('Y-m-d'); }
+function time_pk(int $ts): string { return now_pk($ts)->format('g:i A'); }
+function day_after(string $day): string { return (new DateTimeImmutable($day))->modify('+1 day')->format('Y-m-d'); }
+
+function h(?string $s): string { return htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8'); }
+
+function friendly_error(string $msg): string
+{
+    if (preg_match('/535|auth|credentials|Could not authenticate|Invalid login/i', $msg))
+        return "Zoho did not accept the email + app password. Check the address, make a new app password, and paste it without spaces. (Zoho's Forever Free plan does not allow sending from apps; it needs a paid plan such as Mail Lite.)";
+    if (preg_match('/timed out|timeout|Connection refused|could not connect|Failed to connect/i', $msg))
+        return "Could not reach Zoho's mail server from this hosting. Try again in a minute; if it keeps happening, ask Hostinger support to allow outgoing SMTP on port 465.";
+    if (preg_match('/550|554|blocked|limit|exceeded/i', $msg)) return 'Zoho refused the email (often a sending limit or blocked account): ' . substr($msg, 0, 200);
+    return substr($msg, 0, 300);
+}
+
+function mailer(string $host, string $user, string $pass): PHPMailer
+{
+    $m = new PHPMailer(true);
+    $m->isSMTP();
+    $m->CharSet = 'UTF-8';
+    $m->SMTPAuth = true;
+    $m->Username = $user;
+    $m->Password = $pass;
+    $m->Timeout = 20;
+    $test = getenv('MAILBOT_SMTP_TEST'); // local testing only, e.g. 127.0.0.1:2525
+    if ($test) {
+        [$th, $tp] = explode(':', $test);
+        $m->Host = $th; $m->Port = (int)$tp; $m->SMTPSecure = ''; $m->SMTPAutoTLS = false;
+    } else {
+        $m->Host = $host; $m->Port = 465; $m->SMTPSecure = PHPMailer::ENCRYPTION_SMTPS;
+    }
+    return $m;
+}
+
+/** Log in to Zoho; returns [host, null] or [null, error]. */
+function find_working_host(string $user, string $pass): array
+{
+    @set_time_limit(180);
+    $last = '';
+    foreach (ZOHO_HOSTS as $host) {
+        $m = mailer($host, $user, $pass);
+        try {
+            if ($m->smtpConnect()) { $m->smtpClose(); return [$host, null]; }
+        } catch (Throwable $e) {
+            $last = $e->getMessage();
+        }
+        $m->smtpClose();
+        if (getenv('MAILBOT_SMTP_TEST')) break;
+    }
+    return [null, friendly_error($last)];
+}
+
+function unsub_token(string $secret, string $email): string
+{
+    return substr(hash_hmac('sha256', strtolower($email), $secret), 0, 24);
+}
+
+function unsub_link(array $s, string $email): string
+{
+    return rtrim($s['base_url'], '/') . '/unsubscribe.php?e=' . rawurlencode($email) . '&t=' . unsub_token($s['secret'], $email);
+}
+
+function fill(string $t, string $email, ?string $name): string
+{
+    $name = trim((string)$name);
+    $first = $name !== '' ? preg_split('/\s+/', $name)[0] : '';
+    $t = preg_replace('/\{\s*first_?name\s*\}/i', $first !== '' ? $first : 'there', $t);
+    $t = preg_replace('/\{\s*name\s*\}/i', $name !== '' ? $name : 'there', $t);
+    return preg_replace('/\{\s*email\s*\}/i', $email, $t);
+}
+
+/** Send the template to one person. Throws on failure. */
+function send_template(array $s, string $email, ?string $name): void
+{
+    $subject = fill($s['subject'], $email, $name);
+    $text = fill($s['body'], $email, $name);
+    $unsub = $s['add_unsub'] === '1' && $s['base_url'] !== '';
+    $link = $unsub ? unsub_link($s, $email) : '';
+    $m = mailer($s['smtp_host'], $s['from_email'], $s['smtp_pass']);
+    $m->setFrom($s['from_email'], $s['from_name']);
+    $m->addAddress($email, (string)$name);
+    $m->Subject = $subject;
+    $m->isHTML(true);
+    $m->Body = '<div style="font-family:Arial,sans-serif;font-size:14px;line-height:1.6;color:#111">' . nl2br(h($text)) . '</div>'
+        . ($unsub ? '<p style="margin-top:28px;font-family:Arial,sans-serif;font-size:12px;color:#888">Don\'t want these emails? <a href="' . h($link) . '" style="color:#888">Unsubscribe</a></p>' : '');
+    $m->AltBody = $text . ($unsub ? "\n\n--\nDon't want these emails? Unsubscribe: $link" : '');
+    if ($unsub) $m->addCustomHeader('List-Unsubscribe', '<' . $link . '>');
+    $m->send();
+}
+
+function not_ready(array $s): ?string
+{
+    if ($s['from_email'] === '' || $s['smtp_pass'] === '' || $s['smtp_host'] === '') return 'Zoho is not connected yet';
+    if (trim($s['subject']) === '' || trim($s['body']) === '') return 'The email template is empty';
+    return null;
+}
+
+/** "email", "Name, email", "email, Name" or "Name <email>", one per line. */
+function parse_list(string $text): array
+{
+    $ok = []; $bad = []; $seen = [];
+    foreach (preg_split('/[\r\n;]+/', $text) as $line) {
+        $line = trim($line);
+        if ($line === '') continue;
+        if (!preg_match('/[A-Z0-9._%+\'-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i', $line, $mm)) { $bad[] = $line; continue; }
+        $email = strtolower($mm[0]);
+        if (isset($seen[$email])) continue;
+        $seen[$email] = true;
+        $name = trim(preg_replace('/\s+/', ' ', preg_replace('/[<>,\t"]/', ' ', str_replace($mm[0], '', $line))));
+        $ok[] = ['email' => $email, 'name' => $name !== '' ? $name : null];
+    }
+    return [$ok, $bad];
+}
+
+/** One scheduler step. Sends at most one email. Returns ['done' => bool, 'message' => string]. */
+function tick(?int $now = null): array
+{
+    $now = $now ?? time();
+    $r = tick_inner($now);
+    save_settings(['last_tick_at' => $now, 'last_tick_msg' => $r['message']]);
+    return $r;
+}
+
+function tick_inner(int $now): array
+{
+    $pdo = db();
+    $s = settings();
+    $pk = now_pk($now);
+    $day = $pk->format('Y-m-d');
+    $hour = (int)$pk->format('G');
+    if ($s['paused'] === '1') return ['done' => true, 'message' => 'Bot is paused'];
+    if ($nr = not_ready($s)) return ['done' => true, 'message' => $nr];
+    if ($hour < (int)$s['start_hour']) return ['done' => false, 'message' => "Waiting for {$s['start_hour']}:00 Pakistan time"];
+    if ($hour >= (int)$s['end_hour']) return ['done' => true, 'message' => 'Sending hours are over for today'];
+
+    // A send that crashed half-way is marked failed after 10 minutes, never sent twice.
+    $pdo->prepare('UPDATE recipients SET status = "failed", error = "Stopped while sending; check your Zoho Sent folder", updated_at = ? WHERE status = "sending" AND updated_at < ?')
+        ->execute([$now, $now - 600]);
+
+    $cnt = $pdo->prepare('SELECT COUNT(*) FROM recipients WHERE status = "queued" AND day <= ?');
+    $cnt->execute([$day]);
+    $waiting = (int)$cnt->fetchColumn();
+    if ($waiting === 0) return ['done' => true, 'message' => 'Nothing left to send today'];
+
+    // Take the send slot atomically so two runs at the same moment can't both send.
+    $gap = (int)$s['gap'] * 60 - 5; // 5 s tolerance for cron jitter
+    $slot = $pdo->prepare('UPDATE settings SET value = ? WHERE key = "last_send_at" AND CAST(value AS INTEGER) <= ?');
+    $slot->execute([(string)$now, $now - $gap]);
+    if ($slot->rowCount() === 0) return ['done' => false, 'message' => "Waiting for the {$s['gap']}-minute gap ($waiting left)"];
+
+    while (true) {
+        $q = $pdo->prepare('SELECT * FROM recipients WHERE status = "queued" AND day <= ? ORDER BY day, position, id LIMIT 1');
+        $q->execute([$day]);
+        $next = $q->fetch();
+        if (!$next) return ['done' => true, 'message' => 'Nothing left to send today'];
+        $claim = $pdo->prepare('UPDATE recipients SET status = "sending", updated_at = ? WHERE id = ? AND status = "queued"');
+        $claim->execute([$now, $next['id']]);
+        if ($claim->rowCount() === 0) continue;
+
+        $u = $pdo->prepare('SELECT 1 FROM unsubscribes WHERE email = ?');
+        $u->execute([$next['email']]);
+        if ($u->fetchColumn()) {
+            $pdo->prepare('UPDATE recipients SET status = "skipped", error = "Unsubscribed", updated_at = ? WHERE id = ?')->execute([$now, $next['id']]);
+            continue; // skipping costs no gap
+        }
+        try {
+            send_template($s, $next['email'], $next['name']);
+            $pdo->prepare('UPDATE recipients SET status = "sent", sent_at = ?, error = NULL, updated_at = ? WHERE id = ?')->execute([time(), time(), $next['id']]);
+            return ['done' => $waiting - 1 === 0, 'message' => "Sent to {$next['email']} (" . ($waiting - 1) . ' left)'];
+        } catch (Throwable $e) {
+            $err = friendly_error($e->getMessage());
+            $pdo->prepare('UPDATE recipients SET status = "failed", error = ?, updated_at = ? WHERE id = ?')->execute([$err, time(), $next['id']]);
+            return ['done' => $waiting - 1 === 0, 'message' => "Failed for {$next['email']}: $err"];
+        }
+    }
+}

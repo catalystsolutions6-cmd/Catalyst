@@ -21,7 +21,7 @@ const ZOHO_HOSTS = [
     'smtppro.zoho.com.au', 'smtp.zoho.com.au',
 ];
 const BREVO_HOST = 'smtp-relay.brevo.com';
-const BOT_VERSION = '2026-12-03.3';
+const BOT_VERSION = '2026-12-03.4';
 const BREVO_API = 'api.brevo.com'; // smtp_host value when sending with a Brevo API key (HTTPS, never blocked by hosting)
 // "Update bot" button downloads the latest files from here.
 const UPDATE_BASE = 'https://raw.githubusercontent.com/catalystsolutions6-cmd/Catalyst/claude/project-thread-2xumzf/email-bot-hostinger/source/';
@@ -65,6 +65,7 @@ const DEFAULTS = [
     'provider' => 'zoho', 'smtp_user' => '', // provider: zoho (paid Zoho plan) | brevo (free, 300 emails/day)
     'subject' => '', 'body' => '', 'add_unsub' => '1',
     'start_hour' => '10', 'end_hour' => '21', 'gap' => '5',
+    'attachments' => '[]', // JSON list of {file, name, size}; files live in data/attachments
     'paused' => '0', 'last_send_at' => '0', 'last_tick_at' => '0', 'last_tick_msg' => '',
 ];
 
@@ -112,6 +113,29 @@ function now_pk(?int $ts = null): DateTimeImmutable
 function today_pk(?int $ts = null): string { return now_pk($ts)->format('Y-m-d'); }
 function time_pk(int $ts): string { return now_pk($ts)->format('g:i A'); }
 function day_after(string $day): string { return (new DateTimeImmutable($day))->modify('+1 day')->format('Y-m-d'); }
+
+const ATTACH_MAX_TOTAL = 5 * 1024 * 1024; // 5 MB for all files together (bigger emails often land in spam)
+const ATTACH_TYPES = ['pdf', 'doc', 'docx', 'xls', 'xlsx', 'csv', 'ppt', 'pptx', 'txt', 'jpg', 'jpeg', 'png', 'gif', 'zip', 'odt', 'rtf'];
+
+function attach_dir(): string
+{
+    $d = dirname(__DIR__) . '/data/attachments';
+    if (!is_dir($d)) mkdir($d, 0700, true);
+    return $d;
+}
+
+/** Attachments that still exist on disk: [['file' => ..., 'name' => ..., 'size' => ..., 'path' => ...], ...] */
+function attachments(array $s): array
+{
+    $out = [];
+    foreach ((array)json_decode($s['attachments'] ?: '[]', true) as $a) {
+        $path = attach_dir() . '/' . basename((string)($a['file'] ?? ''));
+        if (is_file($path)) $out[] = $a + ['path' => $path];
+    }
+    return $out;
+}
+
+function human_size(int $b): string { return $b >= 1048576 ? round($b / 1048576, 1) . ' MB' : max(1, (int)round($b / 1024)) . ' KB'; }
 
 function h(?string $s): string { return htmlspecialchars((string)$s, ENT_QUOTES, 'UTF-8'); }
 
@@ -245,6 +269,8 @@ function send_template(array $s, string $email, ?string $name): void
         $sender = ['email' => $s['from_email']] + ($s['from_name'] !== '' ? ['name' => $s['from_name']] : []);
         $msg = ['sender' => $sender, 'replyTo' => $sender, 'to' => [['email' => $email] + ($name ? ['name' => $name] : [])],
             'subject' => $subject, 'htmlContent' => $html, 'textContent' => $plain];
+        $files = attachments($s);
+        if ($files) $msg['attachment'] = array_map(fn($a) => ['name' => $a['name'], 'content' => base64_encode((string)file_get_contents($a['path']))], $files);
         if ($unsub) $msg['headers'] = ['List-Unsubscribe' => '<' . $link . '>'];
         [$code, $j, $raw] = brevo_api($s['smtp_pass'], 'POST', '/smtp/email', $msg);
         if ($code < 200 || $code >= 300) throw new RuntimeException(brevo_api_error($code, $j, $raw));
@@ -259,6 +285,7 @@ function send_template(array $s, string $email, ?string $name): void
     $m->Body = $html;
     $m->AltBody = $plain;
     if ($unsub) $m->addCustomHeader('List-Unsubscribe', '<' . $link . '>');
+    foreach (attachments($s) as $a) $m->addAttachment($a['path'], $a['name']);
     $m->send();
 }
 

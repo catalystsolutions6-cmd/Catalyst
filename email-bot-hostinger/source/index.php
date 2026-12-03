@@ -108,6 +108,36 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             db()->prepare('UPDATE recipients SET status = "queued", error = NULL WHERE day = ? AND status = "failed"')->execute([$p('day')]); back($self . '#lists');
         case 'pause':
             save_settings(['paused' => $p('paused') === '1' ? '1' : '0']); back($self);
+        case 'attach':
+            $list = attachments($s); $total = array_sum(array_column($list, 'size')); $added = []; $errs = [];
+            $f = $_FILES['files'] ?? null;
+            $n = $f ? count((array)$f['name']) : 0;
+            for ($i = 0; $i < $n; $i++) {
+                $orig = (string)$f['name'][$i];
+                if ($orig === '') continue;
+                if ((int)$f['error'][$i] !== UPLOAD_ERR_OK) { $errs[] = "$orig: upload failed (file too big for the hosting?)"; continue; }
+                $ext = strtolower(pathinfo($orig, PATHINFO_EXTENSION));
+                if (!in_array($ext, ATTACH_TYPES, true)) { $errs[] = "$orig: this file type is not allowed"; continue; }
+                $size = (int)$f['size'][$i];
+                if ($total + $size > ATTACH_MAX_TOTAL) { $errs[] = "$orig: all attachments together must stay under " . human_size(ATTACH_MAX_TOTAL); continue; }
+                $name = trim(preg_replace('/[^\w.\- ()]+/u', '_', basename($orig))) ?: "file.$ext";
+                $file = bin2hex(random_bytes(8)) . '.' . $ext;
+                if (!move_uploaded_file($f['tmp_name'][$i], attach_dir() . '/' . $file)) { $errs[] = "$orig: could not save"; continue; }
+                $list[] = ['file' => $file, 'name' => $name, 'size' => $size]; $total += $size; $added[] = $name;
+            }
+            save_settings(['attachments' => json_encode(array_map(fn($a) => ['file' => $a['file'], 'name' => $a['name'], 'size' => $a['size']], $list))]);
+            if ($errs) flash('error', ($added ? 'Added ' . implode(', ', $added) . '. ' : '') . implode('. ', $errs));
+            elseif ($added) flash('ok', 'Attached ' . implode(', ', $added) . '. Every email will include ' . (count($list) === 1 ? 'it' : 'these files') . '.');
+            else flash('error', 'Choose a file first');
+            back($self . '#template');
+        case 'detach':
+            $keep = [];
+            foreach (attachments($s) as $a) {
+                if ($a['file'] === basename($p('file'))) @unlink($a['path']);
+                else $keep[] = ['file' => $a['file'], 'name' => $a['name'], 'size' => $a['size']];
+            }
+            save_settings(['attachments' => json_encode($keep)]);
+            flash('ok', 'Attachment removed.'); back($self . '#template');
         case 'selfupdate':
             [$okU, $msgU] = self_update();
             flash($okU ? 'ok' : 'error', $msgU); back($self . '#settings');
@@ -226,6 +256,18 @@ code.cmd{display:block;background:#0f172a;color:#e2e8f0;padding:10px;border-radi
         <label style="font-weight:400"><input type="checkbox" name="add_unsub" <?= $s['add_unsub'] === '1' ? 'checked' : '' ?>> Add an "Unsubscribe" link at the bottom (recommended, keeps you out of spam)</label>
         <button>Save template</button>
       </form>
+      <hr style="border:0;border-top:1px solid #e2e8f0;margin:18px 0 6px">
+      <?php $atts = attachments($s); ?>
+      <label>Attachments (sent with every email)</label>
+      <?php foreach ($atts as $a): ?>
+        <form method="post" class="row" style="justify-content:space-between;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;margin-bottom:6px"><?= $csrf ?><input type="hidden" name="action" value="detach"><input type="hidden" name="file" value="<?= h($a['file']) ?>">
+          <span>📎 <?= h($a['name']) ?> <span class="hint">(<?= h(human_size((int)$a['size'])) ?>)</span></span><button class="link">Remove</button></form>
+      <?php endforeach; ?>
+      <?php if (!$atts): ?><div class="hint">No attachments.</div><?php endif; ?>
+      <form method="post" enctype="multipart/form-data" class="row"><?= $csrf ?><input type="hidden" name="action" value="attach">
+        <input type="file" name="files[]" multiple accept=".<?= implode(',.', ATTACH_TYPES) ?>" style="flex:1;min-width:200px;margin-top:8px">
+        <button class="btn-g">Attach</button></form>
+      <div class="hint">PDF, Word, Excel, PowerPoint, images or zip. Up to <?= h(human_size(ATTACH_MAX_TOTAL)) ?> in total. Tip: smaller emails are less likely to go to spam.</div>
       <hr style="border:0;border-top:1px solid #e2e8f0;margin:18px 0 6px">
       <form method="post" class="row"><?= $csrf ?><input type="hidden" name="action" value="test">
         <div style="flex:1;min-width:200px"><label>Send a test to</label><input type="email" name="to" placeholder="<?= h($s['from_email'] ?: 'your email') ?>"></div>
